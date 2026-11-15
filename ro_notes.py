@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""RO 冒險筆記 — 離線、加密的 Windows 桌面資料管理工具（v2.6 可攜版）。
+"""RO 冒險筆記 — 離線、加密的 Windows 桌面資料管理工具（v2.7 可攜版）。
 
 這個檔案放 Vault（加密、存檔、備份、還原）與 App（畫面）。
 資料規則在 records.py、表格欄列運算在 table_ops.py、圖片處理在 images.py、
@@ -38,7 +38,7 @@ except ImportError:  # 不是 Windows（只有開發或測試時會遇到），�
     import fcntl
 
 APP = 'RO 冒險筆記'
-VERSION = 'v2.6 可攜版'
+VERSION = 'v2.7 可攜版'
 
 
 def portable_base():
@@ -2908,7 +2908,7 @@ class App:
         ttk.Label(p, text='✧  冒險圖書館  /  圖文筆記與自訂表格', font=('Microsoft JhengHei UI', 16, 'bold')).pack(anchor='w', pady=(0, 12))
         toolbar = ttk.Frame(p)
         toolbar.pack(fill='x', pady=(0, 10))
-        buttons = [('新增筆記', self.add_note), ('編輯筆記', self.edit_note), ('新增表格', self.add_table),
+        buttons = [('新增筆記', self.add_note), ('新增表格', self.add_table),
                    ('修改表格', self.edit_table), ('刪除選取', self.delete_library_item), ('管理分類', self.manage_categories)]
         for label, cmd in buttons:
             style = 'Accent.TButton' if label.startswith('新增') else 'TButton'
@@ -3100,10 +3100,11 @@ class App:
         for label,cmd in [('新增',add),('重新命名',rename),('刪除',delete)]:ttk.Button(bar,text=label,command=cmd).pack(side='left',padx=4)
         reload()
 
-    def make_rich_window(self, old=None, readonly=False):
+    def make_rich_window(self, old=None, readonly=False, on_edit=None):
         """開啟筆記視窗：readonly 為 True 是閱讀（不等待），否則是編輯（等使用者儲存或取消）。
 
         編輯時回傳表單欄位 {'category', 'title', 'body', 'blocks'}，取消回傳 None。
+        閱讀時若有傳 on_edit（不帶參數的函式），視窗下方多一顆「編輯」按鈕：按下後關閉閱讀視窗並呼叫它。
         內容的載入、插入圖片與轉回區塊都交給 NoteBody（D-19～D-22）。
         """
         old = old or {}
@@ -3214,6 +3215,14 @@ class App:
 
         if readonly:
             ttk.Button(footer, text='關閉閱讀', command=w.destroy).pack(side='right', padx=5)
+            if on_edit is not None:
+                def start_edit():
+                    """「編輯」按鈕：先關閉閱讀視窗，再開啟這篇筆記的編輯視窗。"""
+                    w.destroy()
+                    on_edit()
+
+                ttk.Button(footer, text='編輯', command=start_edit, style='Accent.TButton').pack(side='right', padx=5)
+                ttk.Label(footer, text='要修改內容請按「編輯」').pack(side='left', padx=5)
         else:
             ttk.Button(footer, text='確認儲存', command=save_note, style='Accent.TButton').pack(side='right', padx=5)
             ttk.Button(footer, text='取消', command=w.destroy).pack(side='right', padx=5)
@@ -3252,13 +3261,46 @@ class App:
             self.refresh_dashboard()
 
     def read_note(self):
-        """用閱讀視窗開啟選取的筆記。"""
+        """用閱讀視窗開啟選取的筆記；閱讀視窗裡有「編輯」按鈕可以直接改這一篇。"""
         selected = self.library_selected()
         if selected and selected[0] == 'notes':
-            self.make_rich_window(self.data['notes'][selected[1]], True)
+            self.show_note(self.data['notes'][selected[1]])
+
+    def show_note(self, note):
+        """開啟一篇筆記的閱讀視窗（note 是筆記的資料物件），附「編輯」按鈕。"""
+        self.make_rich_window(note, True, on_edit=lambda: self.edit_note_record(note))
+
+    def note_index(self, note):
+        """回傳筆記資料物件在清單裡的位置（比對同一個物件）；已經不在清單裡時回傳 None。"""
+        for position, item in enumerate(self.data['notes']):
+            if item is note:
+                return position
+        return None
+
+    def edit_note_record(self, note):
+        """從閱讀視窗按「編輯」：開啟這篇筆記的編輯視窗，儲存或取消之後回到它的閱讀視窗。
+
+        有儲存回傳 True。筆記在這段期間被刪掉時提示並回傳 False。
+        """
+        index = self.note_index(note)
+        if index is None:
+            self.hint('找不到這篇筆記，它可能已經被刪除了。')
+            return False
+        fields = self.note_form(note)
+        saved = False
+        if fields:
+            self.apply_note(fields, index)
+            self.refresh_notes()
+            self.refresh_search()
+            saved = True
+        if self.note_index(note) is not None:
+            self.show_note(note)
+        return saved
 
     def edit_note(self):
-        """編輯選取的筆記；沒有選取（或選到的是表格）時提示（D-14），選取多筆時提示「請只選取一筆」。"""
+        """直接編輯選取的筆記（畫面上已經沒有這顆按鈕，改從閱讀視窗的「編輯」進入；保留給程式內部呼叫）。
+
+        沒有選取（或選到的是表格）時提示（D-14），選取多筆時提示「請只選取一筆」。"""
         selected = self.library_one('請先選取要編輯的筆記。')
         if not selected:
             return
@@ -3920,7 +3962,7 @@ class App:
     def open_character_card(self, idx):
         """開啟角色名冊裡第 idx 隻角色的資料頁（規格第 11 節），回傳 CharacterPage；idx 超出範圍時回傳 None。
 
-        v2.4 是切到「角色資料」分頁並直接開啟編輯表單；v2.6 改成先開唯讀的角色資料頁，
+        v2.4 是切到「角色資料」分頁並直接開啟編輯表單；v2.7 改成先開唯讀的角色資料頁，
         要修改再按頁面上的「編輯」。角色清單上的選取會跟著移到這隻角色。
         """
         characters = self.data['characters']
