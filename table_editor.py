@@ -78,6 +78,8 @@ SHORT_NAME_LIMIT = 24
 ARROW_STEPS = {'Up': (-1, 0), 'Down': (1, 0), 'Left': (0, -1), 'Right': (0, 1)}
 # 工具列下方操作說明一開始的換行寬度（像素）。
 HINT_WRAP = 1060
+# 視窗開啟時的大小（寬, 高）；螢幕放不下時由主程式縮小（v2.9）。
+WINDOW_SIZE = (1100, 700)
 # 工具列下方的操作說明。
 HINT_TEXT = ('雙擊或按 Enter／F2 編輯｜Enter 下一列・Tab 下一欄・Shift+Tab 上一欄・Esc 取消｜'
              'Ctrl+C 複製・Ctrl+V 貼上・Ctrl+Shift+V 貼上為新列｜Ctrl+A 全選・Delete 刪除選取列｜'
@@ -201,6 +203,8 @@ class TableEditor:
         self.buttons = {}
         table_ops.normalize(table)
         self.window = tk.Toplevel(app.root)
+        # 先隱藏，內容建好、放到主視窗正中央之後才顯示（v2.9）。
+        self.window.withdraw()
         self.build()
         self.refresh()
         if self.table['rows']:
@@ -211,7 +215,21 @@ class TableEditor:
         # 焦點落在視窗本身時轉交給格線（視窗本身沒有按鍵綁定，快捷鍵都綁在格線上）。
         self.window.bind('<FocusIn>', self.on_window_focus_in)
         self.refresh_save_state()
+        self.show_window()
         self.focus_grid()
+
+    def show_window(self):
+        """把視窗放到主視窗的正中央後顯示（v2.9）。
+
+        主程式有提供 app.place_child(視窗, (寬, 高)) 時交給它（它會算位置、確保不跑出螢幕）；
+        沒有提供時只設定大小，位置交給作業系統。
+        """
+        place = getattr(self.app, 'place_child', None)
+        if callable(place):
+            place(self.window, WINDOW_SIZE)
+        else:
+            self.window.geometry(str(WINDOW_SIZE[0]) + 'x' + str(WINDOW_SIZE[1]))
+        self.window.deiconify()
 
     # ----------------------------------------------------------------- 建立畫面
 
@@ -219,7 +237,6 @@ class TableEditor:
         """建立視窗內容：兩排工具列、操作說明、格線（含垂直與水平捲軸）與狀態列。"""
         window = self.window
         self.update_title()
-        window.geometry('1100x700')
         window.minsize(880, 460)
         toolbar = ttk.Frame(window, padding=(8, 8, 8, 2))
         toolbar.pack(fill='x')

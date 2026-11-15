@@ -338,23 +338,77 @@ def make_photo(im):
 
     兩個值都是 base64 的 JPEG：photo 長邊不超過 1280、photo_thumb 長邊不超過 320，
     原圖比較小時不放大。圖片若還帶著 EXIF 方向標記，會先轉正。
+    （v2.9 起角色照片存成圖片檔，主程式改用 make_photo_bytes；這個函式留給需要 base64 的地方。）
+    """
+    return {key: _to_base64(value) for key, value in make_photo_bytes(im).items()}
+
+
+def make_photo_bytes(im):
+    """把角色照片整理成要存成圖片檔的內容，回傳 {'photo': JPEG 位元組, 'photo_thumb': JPEG 位元組}。
+
+    規則與 make_photo 相同：photo 長邊不超過 1280、photo_thumb 長邊不超過 320，原圖比較小時不放大，
+    帶著 EXIF 方向標記時先轉正。
     """
     upright = _apply_orientation(im)
     large = shrink(upright, PHOTO_MAX_SIDE)
     thumb = shrink(large, THUMB_MAX_SIDE)
     return {
-        'photo': encode_jpeg(large),
-        'photo_thumb': encode_jpeg(thumb),
+        'photo': base64.b64decode(encode_jpeg(large)),
+        'photo_thumb': base64.b64decode(encode_jpeg(thumb)),
     }
 
 
 def prepare_note_image(im):
     """把要插入筆記的新圖縮到長邊不超過 1600，編碼成 JPEG（品質 88），回傳 base64 字串。
 
-    回傳值可以直接當成筆記圖片區塊 {'type': 'image', 'data': ...} 的 data。
     選用 JPEG 的依據見本檔開頭的說明（v2.4 用與格式無關的 Image.open 載入，也讀得到）。
     圖片若還帶著 EXIF 方向標記，會先轉正；原圖比較小時不放大。
+    （v2.9 起筆記圖片存成圖片檔，主程式改用 prepare_note_image_bytes。）
     """
+    return _to_base64(prepare_note_image_bytes(im))
+
+
+def prepare_note_image_bytes(im):
+    """與 prepare_note_image 相同（長邊 1600、品質 88 的 JPEG），但回傳 JPEG 檔案的位元組，用來存成圖片檔。"""
     upright = _apply_orientation(im)
     small = shrink(upright, NOTE_MAX_SIDE)
-    return encode_jpeg(small, NOTE_JPEG_QUALITY)
+    return base64.b64decode(encode_jpeg(small, NOTE_JPEG_QUALITY))
+
+
+def decode_bytes(raw):
+    """把圖片檔的位元組轉回已完整載入的 PIL.Image（照原樣、不依 EXIF 轉正）；內容無效時丟 ValueError。
+
+    與 decode 相同，只是輸入是圖片檔本身而不是 base64。像素數超過 MAX_PIXELS 時在解碼前丟 ImageTooLarge。
+    """
+    if not isinstance(raw, (bytes, bytearray, memoryview)):
+        raise ValueError('圖片資料必須是位元組。')
+    data = bytes(raw)
+    if not data:
+        raise ValueError('圖片資料是空的。')
+    return _open_source(io.BytesIO(data), orient=False)
+
+
+# 從檔頭辨認圖片格式用的標記：(開頭的位元組, 副檔名)。
+_SIGNATURES = (
+    (b'\xff\xd8\xff', 'jpg'),
+    (b'\x89PNG\r\n\x1a\n', 'png'),
+    (b'GIF87a', 'gif'),
+    (b'GIF89a', 'gif'),
+    (b'BM', 'bmp'),
+)
+# 認不出格式時用的副檔名（內容照原樣保存，只是看不出是哪一種圖）。
+UNKNOWN_EXTENSION = 'img'
+
+
+def guess_extension(raw):
+    """看圖片檔的開頭幾個位元組，回傳副檔名（jpg、png、gif、webp、bmp）；認不出來時回傳 'img'。
+
+    只看檔頭、不解碼，所以很快，內容損毀的圖也一樣回傳得出來。
+    """
+    head = bytes(raw[:16]) if raw else b''
+    if head[:4] == b'RIFF' and head[8:12] == b'WEBP':
+        return 'webp'
+    for signature, extension in _SIGNATURES:
+        if head.startswith(signature):
+            return extension
+    return UNKNOWN_EXTENSION

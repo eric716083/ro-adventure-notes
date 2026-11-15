@@ -41,6 +41,8 @@ CATEGORY_LIST_KEYS = ('note_categories', 'table_categories', 'library_categories
 LIBRARY_KINDS = ('notes', 'tables')
 NOTHING_SELECTED = '沒有選取要刪除的項目。'
 NAME_LIMIT = 8
+# 角色照片的鍵：v2.9 記圖片檔名（photo_file、photo_thumb_file），v2.8 以前是存在資料檔裡的 base64（photo、photo_thumb）。
+PHOTO_FIELDS = ('photo_file', 'photo_thumb_file', 'photo', 'photo_thumb')
 
 
 # ---------------------------------------------------------------- 內部小工具
@@ -249,7 +251,7 @@ def _character_delete_impact(data, targets):
         name = _field(character, 'name')
         if name and name not in removed_names:
             removed_names.append(name)
-        if _field(character, 'photo') or _field(character, 'photo_thumb'):
+        if any(_field(character, key) for key in PHOTO_FIELDS):
             photos += 1
     remaining_names = []
     for index, character in enumerate(characters):

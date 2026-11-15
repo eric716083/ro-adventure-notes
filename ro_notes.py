@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
-"""RO 冒險筆記 — 離線、加密的 Windows 桌面資料管理工具（v2.8 可攜版）。
+"""RO 冒險筆記 — 離線、加密的 Windows 桌面資料管理工具（v2.9 可攜版）。
 
-這個檔案放 Vault（加密、存檔、備份、還原）與 App（畫面）。
+這個檔案放 Vault（加密、存檔、備份、還原）、圖片檔（data/images）與 App（畫面）。
 資料規則在 records.py、表格欄列運算在 table_ops.py、圖片處理在 images.py、
 表格編輯器視窗在 table_editor.py。
 角色照片用到的畫面元件也在這裡：照片框（PhotoBox）、放大檢視（PhotoViewer）、
@@ -10,15 +10,19 @@
 import base64
 import copy
 import errno
+import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import sys
 import traceback
+import zipfile
 from datetime import datetime
 from pathlib import Path
 import tkinter as tk
+import tkinter.font as tkfont
 from tkinter import ttk, messagebox, simpledialog, filedialog
 
 from PIL import Image, ImageTk, ImageGrab
@@ -38,7 +42,12 @@ except ImportError:  # 不是 Windows（只有開發或測試時會遇到），�
     import fcntl
 
 APP = 'RO 冒險筆記'
-VERSION = 'v2.8 可攜版'
+VERSION = 'v2.9 可攜版'
+
+# 畫面字型與大小（v2.9 整體放大一級：清單與一般文字 11 → 12pt，筆記內文 12 → 13pt）。
+UI_FONT = 'Microsoft JhengHei UI'
+BASE_SIZE = 12
+BODY_SIZE = 13
 
 
 def portable_base():
@@ -69,6 +78,25 @@ def lock_path():
 def error_log_path():
     """回傳錯誤記錄檔的位置（data/error.log）。每次呼叫都重新計算，測試才能換資料夾。"""
     return ROOT / 'error.log'
+
+
+def images_dir():
+    """回傳圖片檔的資料夾（data/images）。每次呼叫都重新計算，測試才能換資料夾。"""
+    return ROOT / 'images'
+
+
+# 升級前完整備份的資料夾名稱：不在 auto_backups 裡，所以「保留 N 份」的規則不會刪到它。
+UPGRADE_BACKUP_FOLDER = '升級前備份'
+
+
+def upgrade_backup_dir():
+    """回傳升級前完整備份的資料夾（data/升級前備份）。每次呼叫都重新計算，測試才能換資料夾。"""
+    return ROOT / UPGRADE_BACKUP_FOLDER
+
+
+def settings_path():
+    """回傳畫面設定檔的位置（data/settings.json，只記清單的排序方式這類不機密的設定）。"""
+    return ROOT / 'settings.json'
 
 
 def now():
@@ -239,7 +267,267 @@ def backup_hint():
     lines.append('復原方法：先關閉程式 → 把有問題的 vault.roenc 改名留著 → '
                  '把要用的備份檔複製到 data 資料夾並改名為 vault.roenc → 重新啟動。')
     lines.append('主密碼是製作那份備份當時的主密碼。')
+    lines.append('（圖片放在 data\\images 資料夾，換資料檔時不用動它。）')
     return '\n'.join(lines)
+
+
+# ---------------------------------------------------------------------------
+# 圖片檔（v2.9）：筆記圖片與角色照片存在 data/images/，資料檔裡只記檔名
+# ---------------------------------------------------------------------------
+#
+# 檔名是「圖片內容的 SHA-256（64 個小寫十六進位字）＋副檔名」，同一張圖不論貼幾次都只存一份，
+# 檔名本身也能用來核對檔案有沒有壞掉。圖片檔不加密（使用者的決定：只有密碼與文字需要加密）。
+# 資料檔裡的寫法：
+#   筆記圖片區塊  {'type': 'image', 'file': 檔名}          （v2.8 以前是 'data': base64）
+#   角色照片      'photo_file'、'photo_thumb_file': 檔名   （v2.8 以前是 'photo'、'photo_thumb': base64）
+# 第一次用 v2.9 開啟舊資料時自動轉換（Vault.upgrade_pictures）；畫面也還認得舊寫法，轉換不完整時照樣顯示。
+
+IMAGE_NAME_PATTERN = re.compile(r'[0-9a-f]{64}\.(?:jpg|png|gif|webp|bmp|img)')
+NOTE_IMAGE_FILE_KEY = 'file'
+LEGACY_NOTE_IMAGE_KEY = 'data'
+# 角色照片：v2.9 的鍵（檔名）→ v2.8 以前的鍵（base64）。
+PHOTO_FILE_KEYS = {'photo_file': 'photo', 'photo_thumb_file': 'photo_thumb'}
+# 備份壓縮檔（「備份資料」與緊急另存）裡的固定名稱。
+BACKUP_VAULT_NAME = 'vault.roenc'
+BACKUP_IMAGES_FOLDER = 'images/'
+BACKUP_README_NAME = '說明.txt'
+BACKUP_README_TEXT = (
+    'RO 冒險筆記的備份（v2.9 以後的格式）\n\n'
+    'vault.roenc 是加密的資料檔（帳號、密碼、角色、航點、筆記與表格的文字），要用主密碼才能打開。\n'
+    'images 資料夾是筆記圖片與角色照片（沒有加密）。\n\n'
+    '要讀回來：在程式裡按「還原備份」，直接選這個 .zip 檔就好，不用先解壓縮。\n'
+)
+# 備份壓縮檔裡單一個檔案的大小上限：壞掉或被改過的壓縮檔不會塞爆磁碟。
+BACKUP_MEMBER_LIMIT = 200 * 1024 * 1024
+# 這一次執行期間才存進 data/images 的圖片（例如剛插入、還沒按儲存的筆記圖片）：清理沒人用的圖片時絕不刪。
+_FRESH_PICTURES = set()
+
+
+class ImageMissing(ValueError):
+    """資料裡記著的圖片檔找不到（被刪掉或沒有一起複製過來）。屬於 ValueError，攔 ValueError 也接得到。"""
+
+
+def is_image_name(value):
+    """判斷 value 是不是 v2.9 的圖片檔名（64 個十六進位字＋認得的副檔名）。不是字串一律回傳 False。"""
+    return isinstance(value, str) and IMAGE_NAME_PATTERN.fullmatch(value) is not None
+
+
+def image_file_path(name):
+    """回傳圖片檔的完整路徑；檔名不合規定時丟 ValueError（資料被改過也不會讀到 data/images 以外的檔案）。"""
+    if not is_image_name(name):
+        raise ValueError('圖片檔名無效。')
+    return images_dir() / name
+
+
+def sha256_of_file(path):
+    """一段一段讀取檔案並算出 SHA-256（十六進位字串），大檔也不會一次吃光記憶體。"""
+    digest = hashlib.sha256()
+    with open(path, 'rb') as fp:
+        for chunk in iter(lambda: fp.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def picture_name_for(raw):
+    """算出一張圖片（圖片檔的位元組）在 data/images 裡的檔名：內容的 SHA-256 加上依檔頭判斷的副檔名。"""
+    return hashlib.sha256(raw).hexdigest() + '.' + images.guess_extension(raw)
+
+
+def store_image_bytes(raw):
+    """把一張圖片照原樣存進 data/images，回傳檔名。內容一模一樣的圖已經在了就不再寫一次。
+
+    寫法與資料檔相同（暫存檔 → 寫入磁碟 → 改名取代），寫完再讀回來核對一次 SHA-256，
+    對不上就丟 OSError。圖片內容是空的時丟 ValueError。
+    """
+    raw = bytes(raw)
+    if not raw:
+        raise ValueError('圖片資料是空的。')
+    name = picture_name_for(raw)
+    digest = name.split('.', 1)[0]
+    path = images_dir() / name
+    try:
+        if path.stat().st_size == len(raw) and sha256_of_file(path) == digest:
+            _FRESH_PICTURES.add(name)
+            return name
+    except OSError:
+        pass
+    images_dir().mkdir(parents=True, exist_ok=True)
+    write_bytes_atomic(path, raw)
+    if sha256_of_file(path) != digest:
+        raise OSError(errno.EIO, '圖片檔寫入後核對不符', str(path))
+    _FRESH_PICTURES.add(name)
+    return name
+
+
+def read_image_file(name):
+    """讀取 data/images 裡的一張圖片，回傳位元組。檔案不見時丟 ImageMissing，檔名無效時丟 ValueError。"""
+    path = image_file_path(name)
+    try:
+        return path.read_bytes()
+    except FileNotFoundError as exc:
+        raise ImageMissing('找不到圖片檔：' + name) from exc
+
+
+def legacy_image_bytes(value):
+    """把 v2.8 以前存在資料裡的 base64 圖片轉回圖片檔的位元組；不是字串、解不開或是空的時回傳 None。
+
+    解碼方式與 v2.4 相同（不嚴格的 base64.b64decode），舊版讀得到的圖這裡都讀得到。
+    """
+    if not isinstance(value, str) or not value or is_image_name(value):
+        return None
+    try:
+        raw = base64.b64decode(value)
+    except (ValueError, TypeError):
+        return None
+    return raw or None
+
+
+def picture_bytes(ref):
+    """依圖片的「參照」取得圖片檔的位元組：ref 是 v2.9 的檔名，或 v2.8 以前的 base64。
+
+    檔名對應的檔案不見時丟 ImageMissing；其他無效的內容丟 ValueError。
+    """
+    if is_image_name(ref):
+        return read_image_file(ref)
+    raw = legacy_image_bytes(ref)
+    if raw is None:
+        raise ValueError('圖片資料無效。')
+    return raw
+
+
+def note_image_ref(block):
+    """回傳筆記圖片區塊的參照（檔名，或舊格式的 base64）；都沒有時回傳空字串。"""
+    if not isinstance(block, dict):
+        return ''
+    name = block.get(NOTE_IMAGE_FILE_KEY)
+    if is_image_name(name):
+        return name
+    legacy = block.get(LEGACY_NOTE_IMAGE_KEY)
+    return legacy if isinstance(legacy, str) else ''
+
+
+def _dict_items(data, key):
+    """取出 data[key] 這個清單裡的 dict（其他型別略過）；data 或清單不對時回傳空清單。"""
+    if not isinstance(data, dict) or not isinstance(data.get(key), list):
+        return []
+    return [item for item in data[key] if isinstance(item, dict)]
+
+
+def _note_image_blocks(data):
+    """逐一回傳資料裡所有筆記的圖片區塊（dict）。"""
+    for note in _dict_items(data, 'notes'):
+        blocks = note.get('blocks')
+        if not isinstance(blocks, list):
+            continue
+        for block in blocks:
+            if isinstance(block, dict) and block.get('type') == 'image':
+                yield block
+
+
+def picture_names_in(data):
+    """回傳一份資料用到的所有圖片檔名（set）：筆記圖片區塊與角色照片。"""
+    names = set()
+    for block in _note_image_blocks(data):
+        if is_image_name(block.get(NOTE_IMAGE_FILE_KEY)):
+            names.add(block[NOTE_IMAGE_FILE_KEY])
+    for character in _dict_items(data, 'characters'):
+        for key in PHOTO_FILE_KEYS:
+            if is_image_name(character.get(key)):
+                names.add(character[key])
+    return names
+
+
+def _legacy_slots(data):
+    """逐一回傳資料裡還是舊寫法（base64）、而且解得開的圖片：(所在的 dict, 舊的鍵, 新的鍵)。"""
+    for block in _note_image_blocks(data):
+        if legacy_image_bytes(block.get(LEGACY_NOTE_IMAGE_KEY)) is not None:
+            yield block, LEGACY_NOTE_IMAGE_KEY, NOTE_IMAGE_FILE_KEY
+    for character in _dict_items(data, 'characters'):
+        for new_key, old_key in PHOTO_FILE_KEYS.items():
+            if legacy_image_bytes(character.get(old_key)) is not None:
+                yield character, old_key, new_key
+
+
+def legacy_picture_count(data):
+    """回傳資料裡還有幾張圖片是舊寫法（存在資料檔裡的 base64），也就是需要轉換的數量。
+
+    解不開的 base64 不算（轉換也救不回來，原樣留著，畫面上顯示「圖片無法顯示」）。
+    """
+    return sum(1 for _slot in _legacy_slots(data))
+
+
+def convert_legacy_pictures(data, progress=None):
+    """把舊寫法的圖片搬到 data/images，回傳 (轉換後的新資料, 搬了幾張)。傳進來的 data 完全不動。
+
+    每張圖都照原樣寫出（不重新壓縮、不改畫質），寫好並核對之後才在新資料裡換成檔名。
+    任何一張寫不進去就丟出錯誤，這時新資料直接作廢，呼叫端手上的舊資料不受影響；
+    已經寫出的圖片檔留著無妨（檔名就是內容，下一次轉換直接沿用）。
+    progress 是選用的函式，每搬好一張就呼叫 progress(第幾張, 總共幾張)。
+    """
+    result = copy.deepcopy(data)
+    slots = list(_legacy_slots(result))
+    total = len(slots)
+    for number, (owner, old_key, new_key) in enumerate(slots, start=1):
+        owner[new_key] = store_image_bytes(legacy_image_bytes(owner[old_key]))
+        del owner[old_key]
+        if progress is not None:
+            progress(number, total)
+    return result, total
+
+
+def picture_index_path(backup):
+    """回傳升級前備份旁邊那份圖片清單的路徑（vault_升級前_….roenc → vault_升級前_….pictures.json）。"""
+    backup = Path(backup)
+    return backup.with_name(backup.stem + '.pictures.json')
+
+
+def read_picture_index(backup):
+    """讀升級前備份旁邊的圖片清單，回傳圖片檔名（set）；沒有清單、內容不對或備份的大小對不上時回傳 None。"""
+    try:
+        index = json.loads(picture_index_path(backup).read_text(encoding='utf-8'))
+        if not isinstance(index, dict) or index.get('size') != Path(backup).stat().st_size:
+            return None
+        names = index.get('pictures')
+        if not isinstance(names, list):
+            return None
+        return {name for name in names if is_image_name(name)}
+    except (OSError, ValueError):
+        return None
+
+
+def write_backup_zip(path, vault_bytes, names):
+    """寫出備份壓縮檔（.zip）：加密的資料檔、用到的圖片與一份說明。回傳 (放進幾張圖片, 有問題的圖片檔名清單)。
+
+    圖片找不到、讀不到，或內容和檔名對不上（檔案壞了）時不放進去，列在回傳的清單裡。
+    圖片本來就是壓縮過的格式，所以壓縮檔用「只打包、不壓縮」（快，也不會更小）。
+    和資料檔一樣先寫暫存檔、確實寫入磁碟再改名取代，中途失敗不會留下壞的備份。
+    """
+    path = Path(path)
+    tmp = path.with_name(path.name + '.tmp')
+    added = 0
+    problems = []
+    try:
+        with zipfile.ZipFile(tmp, 'w', compression=zipfile.ZIP_STORED) as archive:
+            archive.writestr(BACKUP_README_NAME, BACKUP_README_TEXT.encode('utf-8'))
+            archive.writestr(BACKUP_VAULT_NAME, bytes(vault_bytes))
+            for name in sorted(names):
+                try:
+                    raw = read_image_file(name)
+                except (ValueError, OSError):
+                    problems.append(name)
+                    continue
+                if hashlib.sha256(raw).hexdigest() != name.split('.', 1)[0]:
+                    problems.append(name)
+                    continue
+                archive.writestr(BACKUP_IMAGES_FOLDER + name, raw)
+                added += 1
+        with open(tmp, 'rb+') as fp:
+            os.fsync(fp.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        remove_quietly(tmp)
+        raise
+    return added, problems
 
 
 # ---------------------------------------------------------------------------
@@ -302,25 +590,101 @@ def load_vault_file(path, password):
     return salt, fernet, decode_vault_data(plaintext)
 
 
+def vault_payload(salt, fernet, data):
+    """把資料加密成資料檔的位元組（外層格式與 v2.4 相同：version、salt、ciphertext）。
+
+    資料裡萬一有落單的代理字元（輸入框裡被刪掉一半的表情符號），寫進檔案時換成替代字元（U+FFFD），
+    不會丟 UnicodeEncodeError。正常資料寫出來的內容與以前完全相同。
+    """
+    text = json.dumps(data, ensure_ascii=False)
+    payload = {
+        'version': 1,
+        'salt': base64.b64encode(salt).decode(),
+        'ciphertext': fernet.encrypt(encode_utf8(text)).decode(),
+    }
+    return json.dumps(payload).encode('utf-8')
+
+
+def read_backup_file(path):
+    """讀取一個備份檔，回傳 (資料檔的位元組, 壓縮檔裡的圖片清單)。不改動任何檔案。
+
+    可以是 .roenc（資料檔本身：每日備份、操作前備份、v2.8 以前的「備份資料」），
+    也可以是 v2.9 的備份壓縮檔（.zip，裡面有 vault.roenc 與 images/）。看的是檔案內容，不是副檔名。
+    壓縮檔壞掉、裡面沒有資料檔或資料檔大得不合理時丟 VaultFormatError；讀不到檔案丟 OSError。
+    圖片清單只收「images/合規定的檔名」，其他東西一律不理。
+    """
+    path = Path(path)
+    if not zipfile.is_zipfile(path):
+        return path.read_bytes(), []
+    try:
+        with zipfile.ZipFile(path) as archive:
+            try:
+                info = archive.getinfo(BACKUP_VAULT_NAME)
+            except KeyError as exc:
+                raise VaultFormatError('壓縮檔裡沒有資料檔（vault.roenc）。') from exc
+            if info.file_size > BACKUP_MEMBER_LIMIT:
+                raise VaultFormatError('壓縮檔裡的資料檔大小不合理。')
+            raw = archive.read(info)
+            members = [item.filename for item in archive.infolist()
+                       if item.filename.startswith(BACKUP_IMAGES_FOLDER)
+                       and is_image_name(item.filename[len(BACKUP_IMAGES_FOLDER):])]
+    except (zipfile.BadZipFile, zipfile.LargeZipFile, NotImplementedError, RuntimeError) as exc:
+        raise VaultFormatError('備份壓縮檔已經損毀，無法讀取。') from exc
+    return raw, members
+
+
 class BackupTicket:
     """已經通過驗證的備份檔內容：還原第一階段（verify_backup）的結果，交給 Vault.install_backup 使用。"""
 
-    def __init__(self, path, raw, salt, fernet, data):
-        """記下備份檔的路徑、原始位元組、salt、金鑰與已整理好的資料。"""
+    def __init__(self, path, raw, salt, fernet, data, pictures=()):
+        """記下備份檔的路徑、資料檔的位元組、salt、金鑰、已整理好的資料，以及壓縮檔裡的圖片清單。"""
         self.path = Path(path)
         self.raw = raw
         self.salt = salt
         self.fernet = fernet
         self.data = data
+        self.pictures = list(pictures)
+        # install_pictures 的結果：放進 data/images 幾張、有幾張壞掉而略過。
+        self.pictures_added = 0
+        self.pictures_damaged = 0
+
+    def install_pictures(self):
+        """把備份壓縮檔裡的圖片放進 data/images（已經有一樣的就略過），回傳放了幾張。
+
+        每張圖都先核對「內容和檔名對得上」，對不上（壓縮檔裡的圖壞了）就略過並計數，不中斷還原。
+        寫不進磁碟時丟 OSError（這時資料檔還沒有被換掉）。不是壓縮檔的備份不做事。
+        """
+        self.pictures_added = 0
+        self.pictures_damaged = 0
+        if not self.pictures:
+            return 0
+        with zipfile.ZipFile(self.path) as archive:
+            for member in self.pictures:
+                name = member[len(BACKUP_IMAGES_FOLDER):]
+                try:
+                    info = archive.getinfo(member)
+                    if info.file_size > BACKUP_MEMBER_LIMIT:
+                        raise ValueError('too large')
+                    raw = archive.read(info)
+                except (KeyError, ValueError, zipfile.BadZipFile, RuntimeError):
+                    self.pictures_damaged += 1
+                    continue
+                if not raw or picture_name_for(raw) != name:
+                    self.pictures_damaged += 1
+                    continue
+                store_image_bytes(raw)
+                self.pictures_added += 1
+        return self.pictures_added
 
 
 def verify_backup(path, password):
     """還原的第一階段：讀取備份檔並驗證密碼與格式，回傳 BackupTicket。完全不改動任何檔案。
 
+    備份檔可以是 .roenc 或 v2.9 的備份壓縮檔（.zip，見 read_backup_file）。
     主密碼錯誤丟 InvalidToken；檔案或內容格式不對丟 VaultFormatError；讀不到檔案丟 OSError。
     驗證時就先套用 records.migrate，資料有問題會在動到資料檔之前被擋下來。
     """
-    raw = Path(path).read_bytes()
+    raw, pictures = read_backup_file(path)
     salt, fernet, plaintext = decrypt_vault_bytes(raw, password)
     data = decode_vault_data(plaintext)
     if not all(key in data for key in ('accounts', 'characters', 'routes')):
@@ -329,7 +693,7 @@ def verify_backup(path, password):
         records.migrate(data)
     except ValueError as exc:
         raise VaultFormatError('資料格式不符。') from exc
-    return BackupTicket(path, raw, salt, fernet, data)
+    return BackupTicket(path, raw, salt, fernet, data, pictures)
 
 
 class Vault:
@@ -367,19 +731,11 @@ class Vault:
         return True
 
     def _payload(self):
-        """把記憶體中的資料加密，回傳要寫進檔案的位元組（外層格式與 v2.4 相同）。
+        """把記憶體中的資料加密，回傳要寫進檔案的位元組（外層格式與 v2.4 相同，見 vault_payload）。
 
-        save 與 dump_to（緊急另存）都靠這個方法，所以它不可以因為資料的內容而失敗：
-        資料裡萬一有落單的代理字元（輸入框裡被刪掉一半的表情符號），寫進檔案時換成替代字元（U+FFFD），
-        不會丟 UnicodeEncodeError。正常資料寫出來的內容與以前完全相同。
+        save 與 dump_to（緊急另存）都靠這個方法，所以它不可以因為資料的內容而失敗。
         """
-        text = json.dumps(self.data, ensure_ascii=False)
-        payload = {
-            'version': 1,
-            'salt': base64.b64encode(self.salt).decode(),
-            'ciphertext': self.fernet.encrypt(encode_utf8(text)).decode(),
-        }
-        return json.dumps(payload).encode('utf-8')
+        return vault_payload(self.salt, self.fernet, self.data)
 
     def save(self):
         """把資料寫回資料檔。寫入「之前」先做每日備份（D-03），備份失敗不擋存檔。
@@ -432,11 +788,147 @@ class Vault:
         return dest
 
     def dump_to(self, path):
-        """把記憶體中的資料加密後另存到指定路徑（存檔失敗時的緊急出口）。
+        """把記憶體中的資料加密後另存到指定路徑（存檔失敗時的緊急出口），回傳 (放進幾張圖片, 有問題的圖片)。
 
-        寫出的檔案格式與資料檔相同、主密碼相同，可以用「還原備份」讀回來。
+        路徑是 .zip 時寫成備份壓縮檔（資料檔加上用到的圖片，見 write_backup_zip）；
+        其他副檔名只寫資料檔本身（回傳 (0, [])）。兩種都是主密碼相同，可以用「還原備份」讀回來。
         """
-        write_bytes_atomic(Path(path), self._payload())
+        path = Path(path)
+        if path.suffix.lower() == '.zip':
+            return write_backup_zip(path, self._payload(), picture_names_in(self.data))
+        write_bytes_atomic(path, self._payload())
+        return 0, []
+
+    def export_backup(self, path):
+        """「備份資料」的檔案工作：把磁碟上的資料檔與它用到的圖片寫成備份壓縮檔，回傳 (圖片張數, 有問題的圖片)。
+
+        呼叫前要先存檔成功，資料檔與記憶體中的資料才會一致。
+        """
+        return write_backup_zip(path, VAULT.read_bytes(), picture_names_in(self.data))
+
+    # ----------------------------------------------------------------- 圖片搬出資料檔（v2.9）
+
+    def keep_upgrade_backup(self):
+        """轉換之前，把目前的資料檔完整複製一份到 data/升級前備份，回傳那份備份的路徑。
+
+        這個資料夾不在 auto_backups 裡，「保留 14 份／10 份」的規則不會刪到它。
+        轉換中斷後再試時，內容一模一樣的備份已經在了就直接沿用，不會再多佔一份空間。
+        複製完會核對內容，對不上就丟 OSError（這時還沒有轉換任何東西）。
+        """
+        folder = upgrade_backup_dir()
+        folder.mkdir(parents=True, exist_ok=True)
+        size = VAULT.stat().st_size
+        digest = sha256_of_file(VAULT)
+        for existing in sorted(folder.glob('*.roenc')):
+            try:
+                if existing.stat().st_size == size and sha256_of_file(existing) == digest:
+                    self._write_picture_index(existing)
+                    return existing
+            except OSError:
+                continue
+        stem = 'vault_升級前_' + now().strftime('%Y%m%d_%H%M%S')
+        dest = folder / (stem + '.roenc')
+        number = 1
+        while dest.exists():
+            number += 1
+            dest = folder / (stem + '_' + str(number) + '.roenc')
+        copy_file_atomic(VAULT, dest)
+        if sha256_of_file(dest) != digest:
+            remove_quietly(dest)
+            raise OSError(errno.EIO, '升級前備份寫入後核對不符', str(dest))
+        self._write_picture_index(dest)
+        return dest
+
+    def _write_picture_index(self, backup):
+        """在升級前備份旁邊記一份「這份備份用到哪些圖片檔」（檔名.pictures.json，只有圖片檔名，不機密）。
+
+        升級前備份永遠留著，每天清理圖片時如果都要解開它（可能幾十 MB）會拖慢開啟；有這份清單就不用解。
+        寫不進去也沒關係（清理時會改成直接解開備份來看），所以不丟錯。
+        """
+        try:
+            index = {'size': Path(backup).stat().st_size, 'pictures': sorted(picture_names_in(self.data))}
+            write_bytes_atomic(picture_index_path(backup), json.dumps(index).encode('utf-8'))
+        except (OSError, TypeError, ValueError):
+            pass
+
+    def upgrade_pictures(self, progress=None):
+        """第一次用 v2.9 開啟舊資料時，把存在資料檔裡的圖片搬到 data/images。不需要轉換時回傳 None。
+
+        順序（每一步都可以被中斷而不弄壞原檔）：
+        1. 把目前的資料檔完整複製到 data/升級前備份（keep_upgrade_backup）。
+        2. 把每張圖照原樣寫成圖片檔並核對（convert_legacy_pictures）；這時資料檔完全沒動。
+        3. 用一般的存檔（先做每日備份、暫存檔改名取代）把資料檔換成新格式。
+        任何一步失敗都丟出錯誤，記憶體中的資料與磁碟上的資料檔維持原本的舊格式，下次開啟會再試一次。
+        成功時回傳 {'pictures': 搬了幾張, 'backup': 升級前備份的路徑}。
+        """
+        if not legacy_picture_count(self.data):
+            return None
+        backup = self.keep_upgrade_backup() if VAULT.exists() else None
+        converted, count = convert_legacy_pictures(self.data, progress)
+        original = self.data
+        self.data = converted
+        try:
+            self.save()
+        except BaseException:
+            self.data = original
+            raise
+        return {'pictures': count, 'backup': backup}
+
+    def clean_unused_pictures(self):
+        """刪掉 data/images 裡「目前的資料與所有自動備份都沒用到」的圖片，回傳刪了幾個。
+
+        刪筆記或換照片的當下不刪檔：每日備份與操作前備份裡的舊資料還指著那些圖，還原之後要看得到。
+        要讀的檔案：資料檔、auto_backups 裡的每一份、升級前備份。只要有一份自動備份或資料檔讀不出來
+        （例如換過主密碼之前做的備份，用現在的金鑰解不開），就無法確定哪些圖還有人用，一張都不刪，回傳 None。
+        升級前備份是舊格式（圖片在檔案裡面），解不開時略過即可；它旁邊有圖片清單（.pictures.json）時直接看清單，不用解開。
+        這一次執行期間才存進來的圖片（例如還沒按儲存的筆記裡的新圖）絕不刪。
+        另外會清掉中斷時留下的暫存檔（*.tmp）。
+        """
+        folder = images_dir()
+        if not folder.is_dir():
+            return 0
+        used = set(picture_names_in(self.data)) | _FRESH_PICTURES
+        required = ([VAULT] if VAULT.exists() else []) + auto_backup_files()
+        optional = []
+        try:
+            optional = sorted(upgrade_backup_dir().glob('*.roenc'))
+        except OSError:
+            optional = []
+        for path in required + optional:
+            names = read_picture_index(path) if path in optional else None
+            if names is None:
+                names = self._picture_names_in_file(path)
+            if names is None:
+                if path in optional:
+                    continue
+                return None
+            used |= names
+        removed = 0
+        for entry in list(folder.iterdir()):
+            name = entry.name
+            if not entry.is_file():
+                continue
+            if name.endswith('.tmp') or (is_image_name(name) and name not in used):
+                try:
+                    entry.unlink()
+                    removed += 1
+                except OSError:
+                    pass
+        return removed
+
+    def _picture_names_in_file(self, path):
+        """讀一個資料檔或備份檔，回傳它用到的圖片檔名（set）；用目前的金鑰解不開或讀不到時回傳 None。
+
+        只用記憶體裡已經有的金鑰（同一個 salt），不重新計算（不需要主密碼，也很快）。
+        """
+        try:
+            salt, ciphertext = parse_vault_bytes(Path(path).read_bytes())
+            if salt != self.salt:
+                return None
+            plaintext = self.fernet.decrypt(ciphertext.encode('ascii', errors='replace'))
+            return picture_names_in(decode_vault_data(plaintext))
+        except (OSError, VaultFormatError, InvalidToken):
+            return None
 
     def verify_password(self, password):
         """檢查 password 能不能解開磁碟上的資料檔；格式不對丟 VaultFormatError，讀不到檔案丟 OSError。"""
@@ -481,16 +973,26 @@ class Vault:
         每日備份失敗不擋還原，原因記在 self.backup_error（沒有失敗時是 None）。
         改名取代之前失敗：丟出原本的錯誤，資料檔與記憶體中的資料都沒有變。
         改名取代之後才出錯：丟 RestoreIncomplete，讓畫面如實說明「檔案已經換了」。
+
+        圖片（v2.9）：備份壓縮檔裡的圖片先放進 data/images（ticket.install_pictures）；
+        備份是舊格式（圖片存在資料檔裡）時，先把圖片搬成圖片檔，寫進資料檔的是轉換後的新格式
+        （用備份本身的 salt 與金鑰加密，主密碼仍是備份的主密碼）。這些都在資料檔被換掉之前完成。
         """
         ROOT.mkdir(parents=True, exist_ok=True)
         self.backup_error = None
+        ticket.install_pictures()
+        data = ticket.data
+        raw = ticket.raw
+        if legacy_picture_count(data):
+            data, _count = convert_legacy_pictures(data)
+            raw = vault_payload(ticket.salt, ticket.fernet, data)
         try:
             self.daily_backup()
         except OSError as exc:
             self.backup_error = exc
-        write_bytes_atomic(VAULT, ticket.raw)
+        write_bytes_atomic(VAULT, raw)
         try:
-            self.salt, self.fernet, self.data = ticket.salt, ticket.fernet, ticket.data
+            self.salt, self.fernet, self.data = ticket.salt, ticket.fernet, data
             records.migrate(self.data)
         except Exception as exc:
             raise RestoreIncomplete('備份檔已經取代資料檔，但載入資料時發生錯誤。') from exc
@@ -810,13 +1312,12 @@ class FormDialog:
         self.entries = {}
         initial = initial or {}
         self.win = tk.Toplevel(parent)
-        if not show:
-            self.win.withdraw()
+        # 先隱藏，內容建好、放到主視窗正中央之後才顯示（v2.9），不會先在螢幕左上角閃一下。
+        self.win.withdraw()
         self.win.title(title)
         self.win.resizable(False, False)
         if show:
             self.win.transient(parent)
-            self.win.grab_set()
         for row, (key, label) in enumerate(fields):
             ttk.Label(self.win, text=label).grid(row=row, column=0, sticky='w', padx=12, pady=7)
             if key in choices:
@@ -835,6 +1336,8 @@ class FormDialog:
         ttk.Button(self.win, text='儲存', command=self.submit).grid(row=len(fields) + 1, column=1, pady=12)
         self.win.bind('<Return>', lambda event: self.submit())
         self.win.bind('<Escape>', lambda event: self.cancel())
+        if show:
+            show_window(self.win, parent)
         if show and self.entries:
             next(iter(self.entries.values())).focus_set()
 
@@ -995,6 +1498,143 @@ def export_table_csv(table, path):
 
 
 # ---------------------------------------------------------------------------
+# 清單排序與畫面設定（v2.9）
+# ---------------------------------------------------------------------------
+#
+# 點清單的欄位標題就照那一欄排序，再點一次反過來。排序只改「畫面上的順序」，資料本身的順序不動
+# （冒險總覽的角色卡片仍然照資料的順序，用卡片上的 ◀ ▶ 調整）。最後一次的排序方式記在 data/settings.json，
+# 下次開啟還是那樣。清單每一列的代號仍然是資料的位置，所以排序之後修改、刪除、多選都作用在正確的那一筆。
+
+# 每張可以排序的清單：記在設定檔裡的名稱 → 沒有設定過時的預設排序 (欄位標題, 是否反向)；None 表示照資料的順序。
+SORT_DEFAULTS = {'accounts': None, 'characters': ('所屬帳號', False), 'routes': None, 'library': None}
+# 排序結果相同時，再用哪一欄分先後（沒有列出的清單照資料的順序）。
+SORT_TIEBREAK = {'characters': '角色名稱'}
+SORT_UP = ' ▲'
+SORT_DOWN = ' ▼'
+
+
+def load_settings():
+    """讀取 data/settings.json，回傳 dict；檔案不存在、讀不到或內容不對時回傳空的 dict（不丟錯）。"""
+    try:
+        value = json.loads(settings_path().read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def save_settings(settings):
+    """把畫面設定寫進 data/settings.json（暫存檔改名取代）。成功回傳 True；寫不進去時回傳 False，不丟錯。"""
+    try:
+        ROOT.mkdir(parents=True, exist_ok=True)
+        text = json.dumps(settings, ensure_ascii=False, indent=1)
+        write_bytes_atomic(settings_path(), text.encode('utf-8'))
+        return True
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+def sort_state_from(settings):
+    """從設定裡取出各清單的排序方式 {清單名稱: (欄位標題, 是否反向) 或 None}，沒有設定的用 SORT_DEFAULTS。"""
+    state = dict(SORT_DEFAULTS)
+    saved = settings.get('sort') if isinstance(settings, dict) else None
+    if isinstance(saved, dict):
+        for key in SORT_DEFAULTS:
+            value = saved.get(key)
+            if (isinstance(value, (list, tuple)) and len(value) == 2 and isinstance(value[0], str)
+                    and isinstance(value[1], bool)):
+                state[key] = (value[0], value[1])
+    return state
+
+
+# 文字排序用的 Windows 排序鍵快取：{文字: 排序鍵}（清單每次重新整理都會排序，同樣的字不必重算）。
+_COLLATION_CACHE = {}
+# Windows 的排序選項：產生排序鍵、不分大小寫、不分全半形、文字裡的數字照大小（道具2 排在 道具10 前面）。
+_LCMAP_SORTKEY = 0x400
+_NORM_IGNORECASE = 0x1
+_NORM_IGNOREWIDTH = 0x20000
+_SORT_DIGITSASNUMBERS = 0x8
+
+
+def windows_sort_key(text):
+    """用 Windows 的繁體中文（台灣）排序規則算出排序鍵（位元組）；算不出來（不是 Windows 等）時回傳 None。
+
+    繁體中文照筆畫排（和檔案總管排檔名的順序相同），英文不分大小寫，文字裡的數字照大小。
+    """
+    if sys.platform != 'win32':
+        return None
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        flags = _LCMAP_SORTKEY | _NORM_IGNORECASE | _NORM_IGNOREWIDTH | _SORT_DIGITSASNUMBERS
+        size = kernel32.LCMapStringEx('zh-TW', flags, text, len(text), None, 0, None, None, 0)
+        if size <= 0:
+            return None
+        buffer = ctypes.create_string_buffer(size)
+        written = kernel32.LCMapStringEx('zh-TW', flags, text, len(text), buffer, size, None, None, 0)
+        if written <= 0:
+            return None
+        return buffer.raw[:written]
+    except Exception:
+        return None
+
+
+def collation_key(text):
+    """文字排序用的鍵（位元組）：Windows 上照繁體中文的筆畫順序；不行的話退回「不分大小寫的字碼順序」。"""
+    if text not in _COLLATION_CACHE:
+        if len(_COLLATION_CACHE) > 20000:
+            _COLLATION_CACHE.clear()
+        key = windows_sort_key(text)
+        _COLLATION_CACHE[text] = key if key is not None else text.casefold().encode('utf-8')
+    return _COLLATION_CACHE[text]
+
+
+def sort_value(value):
+    """把清單上的一格整理成排序用的值：空白回傳 None；數字（例如等級）照大小；其他照文字。
+
+    數字排在文字前面，所以同一欄混著數字與文字時也排得出來，不會出錯。
+    文字照 Windows 繁體中文的排序（筆畫順序、不分大小寫、文字裡的數字照大小，見 collation_key）。
+    """
+    text = str('' if value is None else value).strip()
+    if not text or text == '—':
+        return None
+    try:
+        number = float(text.replace(',', ''))
+    except ValueError:
+        number = None
+    if number is not None and number == number and number not in (float('inf'), float('-inf')):
+        return (0, number, b'')
+    return (1, 0.0, collation_key(text))
+
+
+def sort_rows(rows, position, descending=False, tiebreak=None):
+    """把清單的列 [(代號, 顯示值, 資料物件), ...] 照第 position 欄排序，回傳新的清單（原清單不動）。
+
+    descending 為 True 時由大到小。空白的格子不論哪個方向都排在最後。
+    值相同時：有給 tiebreak（另一欄的位置）就再照那一欄由小到大，否則維持原本的先後（資料的順序）。
+    """
+    def cell(row, column):
+        """取出一列的第 column 欄並整理成排序用的值。"""
+        values = row[1]
+        return sort_value(values[column] if column < len(values) else '')
+
+    filled = [row for row in rows if cell(row, position) is not None]
+    blank = [row for row in rows if cell(row, position) is None]
+    if tiebreak is not None:
+        filled.sort(key=lambda row: cell(row, tiebreak) or (2, 0.0, b''))
+        blank.sort(key=lambda row: cell(row, tiebreak) or (2, 0.0, b''))
+    # Python 的反向排序也會保留「值相同時原本的先後」，所以值相同的幾列不論哪個方向都照 tiebreak 由小到大。
+    filled.sort(key=lambda row: cell(row, position), reverse=descending)
+    return filled + blank
+
+
+def heading_text(column, state):
+    """回傳欄位標題要顯示的文字：目前照這一欄排序時，後面加上 ▲（由小到大）或 ▼（由大到小）。"""
+    if state and state[0] == column:
+        return column + (SORT_DOWN if state[1] else SORT_UP)
+    return column
+
+
+# ---------------------------------------------------------------------------
 # 筆記編輯區（D-19～D-22）
 # ---------------------------------------------------------------------------
 
@@ -1016,6 +1656,32 @@ proc ::ro_notes_watch_text {before after command args} {
 '''
 
 
+# 筆記編輯工具列的樣式按鈕：(樣式名稱, 按鈕上的文字（含快捷鍵）, 快捷鍵的綁定)。
+# 一定要有 Ctrl+B 粗體；大小寫鍵都綁，大寫鎖定開著也按得到。
+NOTE_STYLE_BUTTONS = (
+    ('bold', '粗體 Ctrl+B', ('<Control-b>', '<Control-B>')),
+    ('heading', '大標題 Ctrl+1', ('<Control-Key-1>',)),
+    ('subheading', '小標題 Ctrl+2', ('<Control-Key-2>',)),
+    ('rose', '玫瑰色 Ctrl+R', ('<Control-r>', '<Control-R>')),
+)
+# 筆記內文各種樣式的字級：小標題介於內文（BODY_SIZE）與大標題之間。
+SUBHEADING_SIZE = 15
+HEADING_SIZE = 18
+# 閱讀與編輯筆記視窗開啟時的大小（螢幕放不下時自動縮小）。
+NOTE_WINDOW_SIZE = (960, 720)
+
+
+def configure_note_styles(text):
+    """設定筆記內文（tk.Text）的四種文字樣式：粗體、大標題、小標題、玫瑰色。
+
+    設定的先後就是重疊時的優先順序（後設定的優先）：同時有粗體與標題時，字級照標題。
+    """
+    text.tag_configure('bold', font=(UI_FONT, BODY_SIZE, 'bold'))
+    text.tag_configure('subheading', font=(UI_FONT, SUBHEADING_SIZE, 'bold'), foreground='#9a6f7d')
+    text.tag_configure('heading', font=(UI_FONT, HEADING_SIZE, 'bold'), foreground='#986777')
+    text.tag_configure('rose', foreground='#b36e86')
+
+
 class NoteBody:
     """筆記編輯區的資料邏輯：把區塊載入 Text 元件、插入新圖片、把畫面內容轉回區塊。
 
@@ -1031,7 +1697,11 @@ class NoteBody:
     代價：只記最近一次與圖片有關的操作，在那之前打的字不能再用 Ctrl+Z 復原。
     """
 
-    STYLE_TAGS = ('bold', 'heading', 'rose')
+    STYLE_TAGS = ('bold', 'heading', 'subheading', 'rose')
+    # Tk 一般打字時用的程序（數字鍵盤的「-」也交給它，行為才會和一般按鍵一樣）。
+    TEXT_INSERT_PROC = 'tk::TextInsert'
+    # 大標題與小標題同一段文字只能有一種：套用其中一種時拿掉另一種。
+    EXCLUSIVE_STYLES = {'heading': ('subheading',), 'subheading': ('heading',)}
     PREVIEW_BOX = (720, 420)
     # 記住「被刪掉的內容原本在哪裡」的標記，以及把內容放回去時用的暫時標記。
     RECORD_MARK = 'ro_note_removed_here'
@@ -1058,6 +1728,90 @@ class NoteBody:
         # 這個元件的「復原」一律走 NoteBody.undo：Ctrl+Z（<<Undo>>）與 text.edit_undo() 都一樣。
         text.edit_undo = self.undo
         text.bind('<<Undo>>', self.on_undo_key)
+        # 數字鍵盤的「-」（v2.9）：使用者回報用微軟新注音時只有筆記內文打不出來，原因還沒找到，
+        # 所以在這裡明確處理這個鍵，直接插入半形的「-」。
+        text.bind('<KP_Subtract>', self.on_keypad_minus)
+
+    def on_keypad_minus(self, event=None):
+        """數字鍵盤的「-」：在游標位置插入「-」，回傳 'break'（不再交給其他處理，才不會變成兩個）。
+
+        用 Tk 一般打字時用的同一個程序（tk::TextInsert）插入，所以行為和按一般的按鍵完全一樣：
+        游標在選取範圍裡時先把選取的文字換掉、復原（Ctrl+Z）的分段也一樣；唯讀的閱讀視窗不會被改。
+        """
+        text = self.text
+        try:
+            text.tk.call(self.TEXT_INSERT_PROC, str(text), '-')
+        except tk.TclError:
+            # 萬一 Tk 沒有這個程序：自己做同樣的事。
+            if str(text.cget('state')) == 'disabled':
+                return 'break'
+            try:
+                if text.compare('sel.first', '<=', 'insert') and text.compare('insert', '<=', 'sel.last'):
+                    text.delete('sel.first', 'sel.last')
+            except tk.TclError:
+                pass
+            text.insert('insert', '-')
+            text.see('insert')
+        return 'break'
+
+    # ----------------------------------------------------------------- 文字樣式（v2.9）
+
+    def style_range(self):
+        """回傳樣式要作用的範圍 (開始, 結束)：有選取文字時是選取範圍；沒有選取時是游標前一個字。
+
+        游標在行首（前面沒有同一行的字）時改看游標後面那個字；整篇都是空的時回傳 None。
+        """
+        text = self.text
+        try:
+            return text.index('sel.first'), text.index('sel.last')
+        except tk.TclError:
+            pass
+        insert = text.index('insert')
+        if insert.endswith('.0'):
+            if text.compare(insert, '>=', 'end-1c'):
+                return None
+            return insert, text.index(insert + '+1c')
+        return text.index(insert + '-1c'), insert
+
+    def has_style(self, tag, start=None, end=None):
+        """判斷 start～end 的每一個字是不是都有 tag 這種樣式（沒給範圍時用 style_range）。"""
+        if start is None:
+            found = self.style_range()
+            if found is None:
+                return False
+            start, end = found
+        text = self.text
+        ranges = text.tag_ranges(tag)
+        for position in range(0, len(ranges), 2):
+            first, last = str(ranges[position]), str(ranges[position + 1])
+            if text.compare(first, '<=', start) and text.compare(last, '>=', end):
+                return True
+        return False
+
+    def active_styles(self):
+        """回傳游標或選取文字目前「已套用」的樣式（set），給工具列的按鈕顯示狀態用。"""
+        found = self.style_range()
+        if found is None:
+            return set()
+        return {tag for tag in self.STYLE_TAGS if self.has_style(tag, *found)}
+
+    def toggle_style(self, tag):
+        """切換選取文字的樣式：選取的文字全部都有這種樣式就拿掉，否則整段加上。回傳切換後是否「已套用」。
+
+        沒有選取文字時不做事（回傳目前的狀態）。大標題與小標題互斥：加上其中一種時拿掉另一種。
+        """
+        text = self.text
+        try:
+            start, end = text.index('sel.first'), text.index('sel.last')
+        except tk.TclError:
+            return self.has_style(tag)
+        if self.has_style(tag, start, end):
+            text.tag_remove(tag, start, end)
+            return False
+        for other in self.EXCLUSIVE_STYLES.get(tag, ()):
+            text.tag_remove(other, start, end)
+        text.tag_add(tag, start, end)
+        return True
 
     def load(self, note):
         """把一篇筆記的內容放進編輯區，然後清掉復原紀錄（D-19：Ctrl+Z 不會把整篇清空）。
@@ -1083,17 +1837,28 @@ class NoteBody:
         """把圖片縮成預覽大小，回傳 Tk 可以顯示的 PhotoImage（不影響存檔的資料）。"""
         return ImageTk.PhotoImage(display_copy(picture, self.PREVIEW_BOX), master=self.text)
 
-    def _embed(self, block, index, photo=None):
-        """把一個非文字區塊嵌進編輯區：圖片顯示預覽，其他（或解不開的圖）顯示佔位標籤。
+    # 圖片檔不見、或圖片解不開時，佔位標籤上的文字。
+    MISSING_CAPTION = '［圖片遺失：找不到這張圖片的檔案，位置會保留］'
+    BROKEN_CAPTION = '［圖片無法顯示，資料仍保留］'
+    OTHER_CAPTION = '［無法顯示的內容，資料仍保留］'
 
-        不論哪一種，原本的區塊都記在 self.kept，存檔時原樣寫回。回傳它在編輯區裡的名稱
-        （圖片的名稱或佔位標籤的路徑，也就是 self.kept 的鍵）。
-        photo 是已經做好的預覽圖（把刪掉的圖片放回去時沿用，不必再解碼一次）。
+    def _embed(self, block, index, photo=None):
+        """把一個非文字區塊嵌進編輯區：圖片顯示預覽，其他（或解不開、找不到的圖）顯示佔位標籤。
+
+        不論哪一種，原本的區塊都記在 self.kept，存檔時原樣寫回：圖片檔不見時佔位標籤留在原位，
+        存檔也不會把那個位置洗掉（之後把圖片檔放回 data\\images 就又看得到）。
+        回傳它在編輯區裡的名稱（圖片的名稱或佔位標籤的路徑，也就是 self.kept 的鍵）。
+        photo 是已經做好的預覽圖（把刪掉的圖片放回去時沿用，不必再讀一次檔）。
         """
         is_image = isinstance(block, dict) and block.get('type') == 'image'
+        caption = self.OTHER_CAPTION
         if photo is None and is_image:
+            caption = self.BROKEN_CAPTION
             try:
-                photo = self._preview(images.decode(block.get('data')))
+                photo = self._preview(images.decode_bytes(picture_bytes(note_image_ref(block))))
+            except ImageMissing:
+                caption = self.MISSING_CAPTION
+                photo = None
             except Exception:
                 # 解不開或太大的圖：改用佔位標籤，資料照樣保留（v2.4 會把這種區塊丟掉）。
                 photo = None
@@ -1104,8 +1869,8 @@ class NoteBody:
             self.photos[name] = photo
             self.kept[name] = block
             return name
-        caption = '［圖片無法顯示，資料仍保留］' if is_image else '［無法顯示的內容，資料仍保留］'
-        label = tk.Label(self.text, text=caption, bg='#f4e7e7', fg='#8b5a66', padx=8, pady=4)
+        label = tk.Label(self.text, text=caption, bg='#f4e7e7', fg='#8b5a66', padx=8, pady=4,
+                         font=(UI_FONT, BODY_SIZE))
         self.text.window_create(index, window=label, padx=6, pady=8)
         self.kept[str(label)] = block
         return str(label)
@@ -1113,18 +1878,20 @@ class NoteBody:
     def insert_new_image(self, source):
         """在游標位置插入一張新圖片；source 是檔案路徑、位元組或 PIL.Image。
 
-        新圖先經過 images.prepare_note_image 縮小並編碼（D-22），之後才進資料檔。
-        圖片太大、損毀或不是圖片時丟 ValueError（訊息是中文，可以直接顯示）。
+        新圖先經過 images.prepare_note_image_bytes 縮小並編碼（長邊 1600 的 JPEG，D-22），
+        存成 data/images 裡的圖片檔之後，筆記裡只記檔名（v2.9）。
+        圖片太大、損毀或不是圖片時丟 ValueError（訊息是中文，可以直接顯示）；圖片檔寫不進去時丟 OSError。
         插入之後清掉 Tk 的復原紀錄並記下這一次插入：之後按 Ctrl+Z 只會拿掉這張圖片
         （和它後面補的換行），不會因為位置錯開而刪到旁邊的字。
         """
         picture = images.open_image(source)
-        block = {'type': 'image', 'data': images.prepare_note_image(picture)}
-        name = self._embed(block, 'insert')
+        name = store_image_bytes(images.prepare_note_image_bytes(picture))
+        block = {'type': 'image', NOTE_IMAGE_FILE_KEY: name}
+        embedded = self._embed(block, 'insert')
         self.text.insert('insert', '\n')
         self._forget_record()
         self.text.edit_reset()
-        self._record = {'kind': 'inserted', 'name': name}
+        self._record = {'kind': 'inserted', 'name': embedded}
         return block
 
     def blocks(self):
@@ -1387,8 +2154,9 @@ class NoteBody:
 # 角色照片（規格第 11 節）：照片欄位、照片框、放大檢視與角色資料頁
 # ---------------------------------------------------------------------------
 
-# 角色紀錄裡與照片有關的鍵（都是選用的；v2.4 的資料沒有這兩個鍵）。
-PHOTO_KEYS = ('photo', 'photo_thumb')
+# 角色紀錄裡與照片有關的鍵（都是選用的；v2.4 的資料沒有這些鍵）。
+# v2.9 的 photo_file／photo_thumb_file 記圖片檔名；photo／photo_thumb 是 v2.8 存在資料檔裡的 base64。
+PHOTO_KEYS = ('photo_file', 'photo_thumb_file', 'photo', 'photo_thumb')
 # 冒險總覽卡片上角色名稱最窄的換行寬度（像素）；卡片比較寬時會依實際寬度放寬。
 CARD_NAME_MIN_WRAP = 130
 # 各處照片框的邊長（像素）：冒險總覽的卡片、角色表單的預覽、角色資料頁。
@@ -1413,26 +2181,34 @@ CARDS_SCROLL_INCREMENT = 40
 
 
 def make_photo_fields(source):
-    """把一張圖片整理成角色的照片欄位，回傳 {'photo': ..., 'photo_thumb': ...}（都是 base64 的 JPEG）。
+    """把一張圖片整理成角色的照片欄位，回傳 {'photo_file': 檔名, 'photo_thumb_file': 檔名}。
 
     source 可以是檔案路徑、圖片檔的位元組，或已經在記憶體裡的 PIL.Image（例如剪貼簿的截圖）。
-    一律經過 images.open_image（先檢查像素數、依 EXIF 轉正）與 images.make_photo（縮到長邊 1280 與 320）。
-    圖片太大、損毀或不是圖片時丟 ValueError（訊息是中文，可以直接顯示給使用者）。
+    一律經過 images.open_image（先檢查像素數、依 EXIF 轉正）與 images.make_photo_bytes（縮到長邊 1280 與 320），
+    兩張 JPEG 存進 data/images（v2.9），資料裡只記檔名。
+    圖片太大、損毀或不是圖片時丟 ValueError（訊息是中文，可以直接顯示給使用者）；圖片檔寫不進去時丟 OSError。
     """
-    return images.make_photo(images.open_image(source))
+    made = images.make_photo_bytes(images.open_image(source))
+    return {'photo_file': store_image_bytes(made['photo']),
+            'photo_thumb_file': store_image_bytes(made['photo_thumb'])}
 
 
 def apply_photo(character, source):
-    """把選好的圖片套用到角色 dict（就地修改，只動 photo 與 photo_thumb 兩個鍵），回傳同一個 dict。
+    """把選好的圖片套用到角色 dict（就地修改，只動照片的鍵），回傳同一個 dict。
 
-    圖片有問題時丟 ValueError，角色資料完全不變。
+    舊格式的照片鍵（photo、photo_thumb）一併拿掉，才不會新舊兩張並存。圖片有問題時丟 ValueError，角色資料完全不變。
     """
-    character.update(make_photo_fields(source))
+    fields = make_photo_fields(source)
+    remove_photo(character)
+    character.update(fields)
     return character
 
 
 def remove_photo(character):
-    """把角色 dict 的照片與縮圖拿掉（就地修改），其他鍵不動；真的有拿掉東西時回傳 True。"""
+    """把角色 dict 的照片與縮圖（新舊格式的鍵都算）拿掉（就地修改），其他鍵不動；真的有拿掉東西時回傳 True。
+
+    只拿掉資料裡的檔名，不刪圖片檔：自動備份裡的舊資料可能還用到它（見 Vault.clean_unused_pictures）。
+    """
     removed = False
     for key in PHOTO_KEYS:
         if key in character:
@@ -1442,13 +2218,16 @@ def remove_photo(character):
 
 
 def stored_photo(character, prefer_thumb=False):
-    """回傳角色存的照片資料（base64 字串）；沒有照片時回傳空字串。
+    """回傳角色照片的「參照」：v2.9 的圖片檔名，或 v2.8 以前的 base64；沒有照片時回傳空字串。
 
-    預設先找大圖（photo），沒有才用縮圖；prefer_thumb 為 True 時反過來（卡片與預覽用）。
+    預設先找大圖，沒有才用縮圖；prefer_thumb 為 True 時反過來（卡片與預覽用）。新格式（檔名）優先於舊格式。
     """
     if not isinstance(character, dict):
         return ''
-    keys = ('photo_thumb', 'photo') if prefer_thumb else ('photo', 'photo_thumb')
+    if prefer_thumb:
+        keys = ('photo_thumb_file', 'photo_file', 'photo_thumb', 'photo')
+    else:
+        keys = ('photo_file', 'photo_thumb_file', 'photo', 'photo_thumb')
     for key in keys:
         value = character.get(key)
         if isinstance(value, str) and value:
@@ -1470,12 +2249,13 @@ def display_copy(picture, box):
     return view
 
 
-def photo_image_from_b64(data, box, master):
-    """把 base64 的圖片資料解碼並縮到放得進 box，回傳 Tk 可以顯示的 PhotoImage。
+def photo_image_from_ref(ref, box, master):
+    """依圖片的參照（圖片檔名或舊格式的 base64）讀出圖片、縮到放得進 box，回傳 Tk 可以顯示的 PhotoImage。
 
-    資料無效、損毀或太大時丟 ValueError。回傳的物件要有人留著參考，否則會被回收而變成空白。
+    圖片檔不見時丟 ImageMissing；資料無效、損毀或太大時丟 ValueError（ImageMissing 也是 ValueError）。
+    回傳的物件要有人留著參考，否則會被回收而變成空白。
     """
-    return ImageTk.PhotoImage(display_copy(images.decode(data), box), master=master)
+    return ImageTk.PhotoImage(display_copy(images.decode_bytes(picture_bytes(ref)), box), master=master)
 
 
 def viewer_box(screen_size):
@@ -1505,6 +2285,134 @@ def walk_widgets(widget):
     yield widget
     for child in widget.winfo_children():
         yield from walk_widgets(child)
+
+
+# ---------------------------------------------------------------------------
+# 子視窗的位置（v2.9）：每次開啟都放在主視窗的正中央，而且不跑出螢幕
+# ---------------------------------------------------------------------------
+
+# 視窗外框（左右邊框、上方標題列）的預設寬度：量不到時用（Windows 11 一般的大小）。
+DEFAULT_DECOR = (8, 31)
+
+
+def work_area(widget):
+    """回傳 widget 所在的那一個螢幕可以放視窗的範圍 (左, 上, 右, 下)（扣掉工作列）。
+
+    Windows 上問作業系統「主視窗在哪一個螢幕、那個螢幕扣掉工作列的範圍」，多螢幕也算得對；
+    問不到（或不是 Windows）時用整個主螢幕的大小。
+    """
+    try:
+        if sys.platform == 'win32':
+            import ctypes
+            from ctypes import wintypes
+
+            class MonitorInfo(ctypes.Structure):
+                """Windows 的 MONITORINFO 結構：螢幕的範圍與扣掉工作列之後的範圍。"""
+                _fields_ = [('cbSize', wintypes.DWORD), ('rcMonitor', wintypes.RECT),
+                            ('rcWork', wintypes.RECT), ('dwFlags', wintypes.DWORD)]
+
+            user32 = ctypes.windll.user32
+            user32.MonitorFromWindow.restype = ctypes.c_void_p
+            user32.MonitorFromWindow.argtypes = (ctypes.c_void_p, wintypes.DWORD)
+            user32.GetMonitorInfoW.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
+            hwnd = int(widget.winfo_toplevel().wm_frame(), 16)
+            monitor = user32.MonitorFromWindow(hwnd, 2)  # 2 = 最靠近的螢幕
+            info = MonitorInfo()
+            info.cbSize = ctypes.sizeof(info)
+            if monitor and user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+                rect = info.rcWork
+                if rect.right > rect.left and rect.bottom > rect.top:
+                    return (rect.left, rect.top, rect.right, rect.bottom)
+    except Exception:
+        pass
+    return (0, 0, int(widget.winfo_screenwidth()), int(widget.winfo_screenheight()))
+
+
+def window_decor(anchor):
+    """量出視窗外框的大小 (左右邊框寬, 上方標題列加邊框高)；量不到或不合理時用 DEFAULT_DECOR。"""
+    try:
+        side = int(anchor.winfo_rootx()) - int(anchor.winfo_x())
+        top = int(anchor.winfo_rooty()) - int(anchor.winfo_y())
+    except (tk.TclError, ValueError):
+        return DEFAULT_DECOR
+    if 0 < side <= 30 and 0 < top <= 80:
+        return (side, top)
+    return DEFAULT_DECOR
+
+
+def fit_into_area(size, decor, area):
+    """把視窗的內容大小 (寬, 高) 縮到連外框一起放得進 area（左, 上, 右, 下）；本來就放得下時不變。"""
+    width, height = int(size[0]), int(size[1])
+    room_width = max(200, area[2] - area[0] - decor[0] * 2)
+    room_height = max(150, area[3] - area[1] - decor[1] - decor[0])
+    return (min(width, room_width), min(height, room_height))
+
+
+def centered_position(parent_box, size, decor, area):
+    """算出子視窗外框左上角的位置 (x, y)：子視窗的內容區中心對準主視窗內容區的中心。
+
+    parent_box 是主視窗內容區的 (左, 上, 寬, 高)，size 是子視窗內容區的 (寬, 高)，
+    decor 是外框的 (左右邊框寬, 上方標題列加邊框高)，area 是螢幕可用範圍 (左, 上, 右, 下)。
+    主視窗靠近螢幕邊緣時往內推，子視窗（含外框）不會跑出 area；子視窗比 area 還大時貼齊左上角。
+    """
+    left, top, width, height = (int(value) for value in parent_box)
+    child_width, child_height = (int(value) for value in size)
+    side, title = (int(value) for value in decor)
+    x = left + (width - child_width) // 2 - side
+    y = top + (height - child_height) // 2 - title
+    outer_width = child_width + side * 2
+    outer_height = child_height + title + side
+    x = max(area[0], min(x, area[2] - outer_width))
+    y = max(area[1], min(y, area[3] - outer_height))
+    return (x, y)
+
+
+def place_window(win, anchor, size=None):
+    """把子視窗 win 放到主視窗 anchor 的正中央（不跑出螢幕），回傳 (x, y)。
+
+    size 是 (寬, 高)：有給時一併設定視窗大小（太大時縮到螢幕放得下）；沒給時用視窗內容需要的大小。
+    最好在視窗還隱藏（withdraw）時呼叫，排好位置再顯示，視窗才不會先在左上角閃一下。
+    """
+    win.update_idletasks()
+    area = work_area(anchor)
+    decor = window_decor(anchor)
+    if size is None:
+        wanted = (win.winfo_reqwidth(), win.winfo_reqheight())
+    else:
+        wanted = fit_into_area(size, decor, area)
+    try:
+        parent_box = (anchor.winfo_rootx(), anchor.winfo_rooty(), anchor.winfo_width(), anchor.winfo_height())
+    except tk.TclError:
+        parent_box = (area[0], area[1], area[2] - area[0], area[3] - area[1])
+    if parent_box[2] <= 1 or parent_box[3] <= 1:
+        # 主視窗還沒顯示（量不到大小）：改成放在螢幕中央。
+        parent_box = (area[0], area[1], area[2] - area[0], area[3] - area[1])
+    x, y = centered_position(parent_box, wanted, decor, area)
+    if size is None:
+        win.geometry('+' + str(x) + '+' + str(y))
+    else:
+        win.geometry(str(wanted[0]) + 'x' + str(wanted[1]) + '+' + str(x) + '+' + str(y))
+    return (x, y)
+
+
+def set_named_fonts(root):
+    """把 Tk 的具名字型（輸入框、下拉選單、選單與小對話框預設用的）換成 UI_FONT、BASE_SIZE（v2.9 放大一級）。
+
+    原本這些地方用的是系統預設的小字；字型的粗細等其他設定不變。個別字型換不了時略過。
+    """
+    for name in ('TkDefaultFont', 'TkTextFont', 'TkMenuFont', 'TkHeadingFont', 'TkCaptionFont'):
+        try:
+            tkfont.nametofont(name, root=root).configure(family=UI_FONT, size=BASE_SIZE)
+        except (tk.TclError, RuntimeError):
+            pass
+
+
+def show_window(win, anchor, size=None, modal=True):
+    """把建好內容、還隱藏著的子視窗放到主視窗正中央後顯示；modal 為 True 時獨占輸入（其他視窗暫時不能操作）。"""
+    place_window(win, anchor, size)
+    win.deiconify()
+    if modal:
+        win.grab_set()
 
 
 def character_rows(character):
@@ -1561,9 +2469,9 @@ class PhotoChoice:
         self.action = self.REMOVE if self.original else self.KEEP
 
     def preview_data(self):
-        """回傳預覽要顯示的圖片資料（base64 字串）；目前的狀態沒有照片時回傳空字串。"""
+        """回傳預覽要顯示的圖片參照（圖片檔名，或舊格式的 base64）；目前的狀態沒有照片時回傳空字串。"""
         if self.action == self.SET:
-            return self.fields.get('photo_thumb') or self.fields.get('photo') or ''
+            return self.fields.get('photo_thumb_file') or self.fields.get('photo_file') or ''
         if self.action == self.REMOVE:
             return ''
         return stored_photo(self.original, prefer_thumb=True)
@@ -1582,7 +2490,8 @@ class PhotoChoice:
         """回傳要併進表單結果的鍵。
 
         保留原樣：空的 dict（表單結果裡沒有照片的鍵，合併更新時照片原樣保留）。
-        新照片：photo 與 photo_thumb 兩個字串。移除：兩個鍵都是 None（apply_character 會把鍵刪掉）。
+        新照片：photo_file 與 photo_thumb_file 兩個圖片檔名（圖片檔在選圖時就已經存好）。
+        移除：所有照片的鍵都是 None（apply_character 會把鍵刪掉）。
         """
         if self.action == self.SET:
             return dict(self.fields)
@@ -1640,9 +2549,9 @@ class PhotoBox:
                                start=0, extent=180, style='pieslice',
                                fill=self.FIGURE, outline='', tags='placeholder')
         if caption:
-            size = 9 if side >= 150 else 8
+            size = 10 if side >= 150 else 9
             self.canvas.create_text(middle, side - 5, anchor='s', text=caption, fill=self.CAPTION,
-                                    font=('Microsoft JhengHei UI', size), tags='caption')
+                                    font=(UI_FONT, size), tags='caption')
 
 
 class PhotoViewer:
@@ -1652,22 +2561,24 @@ class PhotoViewer:
     角色資料頁開出來的），關閉時把獨占權還給原本的視窗。
     """
 
-    def __init__(self, parent, data, title='照片', screen_size=None):
-        """parent 是開啟它的視窗，data 是照片的 base64 資料。
+    def __init__(self, parent, data, title='照片', screen_size=None, anchor=None):
+        """parent 是開啟它的視窗，data 是照片的參照（圖片檔名，或舊格式的 base64）。
 
-        screen_size 是 (寬, 高)，不給就用實際的螢幕大小。照片資料無效時丟 ValueError，
-        而且不會留下空白的視窗（先解碼成功才建立視窗）。
+        screen_size 是 (寬, 高)，不給就用照片所在螢幕扣掉工作列的大小。照片無效或圖片檔不見時丟 ValueError，
+        而且不會留下空白的視窗（先讀圖成功才建立視窗）。anchor 是主視窗：放大檢視開在它的正中央（不跑出螢幕）。
         """
         if screen_size is None:
-            screen_size = (parent.winfo_screenwidth(), parent.winfo_screenheight())
+            area = work_area(anchor if anchor is not None else parent)
+            screen_size = (area[2] - area[0], area[3] - area[1])
         self.parent = parent
-        self.image = photo_image_from_b64(data, viewer_box(screen_size), parent)
+        self.image = photo_image_from_ref(data, viewer_box(screen_size), parent)
         self.size = (self.image.width(), self.image.height())
         try:
             self.previous_grab = parent.grab_current()
         except (tk.TclError, KeyError):
             self.previous_grab = None
         self.win = tk.Toplevel(parent)
+        self.win.withdraw()
         self.win.title(title)
         self.win.configure(bg='#3d3338')
         self.win.resizable(False, False)
@@ -1675,16 +2586,13 @@ class PhotoViewer:
         picture = tk.Label(self.win, image=self.image, bd=0, bg='#3d3338', cursor='hand2')
         picture.pack()
         note = tk.Label(self.win, text='點一下照片或按 Esc 關閉', bg='#3d3338', fg='#e9dcdf',
-                        font=('Microsoft JhengHei UI', 10), pady=6)
+                        font=(UI_FONT, BASE_SIZE - 1), pady=6)
         note.pack(fill='x')
         picture.bind('<Button-1>', lambda event: self.close())
         note.bind('<Button-1>', lambda event: self.close())
         self.win.bind('<Escape>', lambda event: self.close())
         self.win.protocol('WM_DELETE_WINDOW', self.close)
-        left = max(0, (int(screen_size[0]) - self.size[0]) // 2)
-        top = max(0, (int(screen_size[1]) - self.size[1] - VIEWER_MARGIN[1] // 2) // 2)
-        self.win.geometry('+' + str(left) + '+' + str(top))
-        self.win.grab_set()
+        show_window(self.win, anchor if anchor is not None else parent)
         self.win.focus_set()
 
     def is_open(self):
@@ -1728,6 +2636,7 @@ class CharacterPage:
         self.photo_shown = None
         self.value_labels = {}
         self.win = tk.Toplevel(app.root)
+        self.win.withdraw()
         self.win.title('角色資料')
         self.win.transient(app.root)
         self.win.resizable(False, False)
@@ -1742,7 +2651,7 @@ class CharacterPage:
         self.photo_note.pack(pady=(6, 0))
         right = ttk.Frame(body)
         right.grid(row=0, column=1, sticky='nw', padx=(24, 0))
-        self.name_label = ttk.Label(right, font=('Microsoft JhengHei UI', 18, 'bold'), foreground='#885d70',
+        self.name_label = ttk.Label(right, font=(UI_FONT, 19, 'bold'), foreground='#885d70',
                                     wraplength=380, justify='left')
         self.name_label.grid(row=0, column=0, columnspan=2, sticky='w', pady=(0, 14))
         for row, (key, label) in enumerate(CHARACTER_PAGE_FIELDS, start=1):
@@ -1758,7 +2667,7 @@ class CharacterPage:
         self.win.bind('<Escape>', lambda event: self.close())
         self.win.protocol('WM_DELETE_WINDOW', self.close)
         self.refresh()
-        self.win.grab_set()
+        show_window(self.win, app.root)
         self.win.focus_set()
 
     def is_open(self):
@@ -1791,9 +2700,12 @@ class CharacterPage:
             return
         self.photo_shown = data
         image = None
+        missing = False
         if data:
             try:
-                image = photo_image_from_b64(data, (PAGE_PHOTO_SIDE, PAGE_PHOTO_SIDE), self.win)
+                image = photo_image_from_ref(data, (PAGE_PHOTO_SIDE, PAGE_PHOTO_SIDE), self.win)
+            except ImageMissing:
+                missing = True
             except Exception:
                 # 照片資料解不開：顯示佔位圖樣，資料本身不動。
                 image = None
@@ -1805,7 +2717,10 @@ class CharacterPage:
             return
         self.photo_data = ''
         self.photo_box.canvas.configure(cursor='')
-        if data:
+        if missing:
+            self.photo_box.show(None, '照片遺失')
+            self.photo_note.configure(text='找不到照片的圖片檔（data\\images 裡的檔案不見了）')
+        elif data:
             self.photo_box.show(None, '照片無法顯示')
             self.photo_note.configure(text='照片資料無法顯示（資料仍保留）')
         else:
@@ -1820,7 +2735,7 @@ class CharacterPage:
             return self.viewer
         title = str(self.character.get('name') or '未命名') + ' 的照片'
         try:
-            self.viewer = PhotoViewer(self.win, self.photo_data, title=title)
+            self.viewer = PhotoViewer(self.win, self.photo_data, title=title, anchor=self.app.root)
         except ValueError as exc:
             messagebox.showerror('圖片錯誤', '無法顯示這張照片：\n' + str(exc), parent=self.win)
             return None
@@ -1917,15 +2832,25 @@ class App:
         self.unsaved = False
         # 畫面是否已經建立完成（解鎖被取消時維持 False）。
         self.ready = False
+        # 畫面設定（各清單的排序方式），存在 data/settings.json。
+        self.settings = load_settings()
+        self.sort_state = sort_state_from(self.settings)
+        # 各清單的排序方式要記在哪個名稱底下 → 那張清單的欄位標題（建立清單時登記）。
+        self.sort_columns = {}
         self.vault = vault if vault is not None else Vault()
         if self.vault.data is None:
             self.unlock()
+            if self.vault.data is not None and not self.upgrade_pictures():
+                self.vault.data = None
         if self.vault.data is None:
             root.destroy()
             return
         self.build()
         root.protocol('WM_DELETE_WINDOW', self.on_close)
         self.ready = True
+        if vault is None:
+            # 正式啟動時：畫面出來之後再清理沒人用的圖片（一天最多一次，見 clean_pictures_quietly）。
+            root.after(800, self.clean_pictures_quietly)
 
     @property
     def data(self):
@@ -2041,6 +2966,84 @@ class App:
                 '（加密的內容壞掉時，看起來和密碼錯誤一模一樣）：\n' + str(VAULT) + '\n\n'
                 + backup_hint())
 
+    # ----------------------------------------------------------------- 圖片搬出資料檔（v2.9）
+
+    def upgrade_pictures(self):
+        """解鎖之後：資料裡還有存在資料檔裡的舊圖片時自動轉換（Vault.upgrade_pictures），回傳可不可以繼續開啟。
+
+        轉換期間顯示「正在升級」的小視窗；成功後說明搬了幾張、升級前的完整備份在哪裡。
+        失敗時說明原本的資料檔沒有改變、下次開啟會再試，然後回傳 False（程式結束，不拿半套的資料繼續用）。
+        """
+        count = legacy_picture_count(self.vault.data)
+        if not count:
+            return True
+        busy = tk.Toplevel(self.root)
+        busy.withdraw()
+        busy.title('正在升級資料')
+        busy.resizable(False, False)
+        busy.transient(self.root)
+        busy.protocol('WM_DELETE_WINDOW', lambda: None)
+        message = tk.StringVar(master=busy)
+        intro = ('第一次用 ' + VERSION + ' 開啟這份資料：\n正在把 ' + str(count) + ' 張圖片搬出資料檔，'
+                 '請稍候，不要關閉程式或拔掉隨身碟。')
+        message.set(intro)
+        ttk.Label(busy, textvariable=message, padding=24, justify='left').pack()
+
+        def progress(number, total):
+            """每搬好一張就更新小視窗上的進度（只重畫，不處理滑鼠與鍵盤）。"""
+            if number == total or number % 5 == 0:
+                message.set(intro + '\n\n已完成 ' + str(number) + ' ／ ' + str(total) + ' 張')
+                busy.update_idletasks()
+
+        try:
+            show_window(busy, self.root, modal=False)
+            busy.update_idletasks()
+        except tk.TclError:
+            pass
+        try:
+            report = self.vault.upgrade_pictures(progress)
+        except Exception as exc:
+            log_exception(exc)
+            busy.destroy()
+            messagebox.showerror(
+                '升級沒有完成',
+                '把圖片搬出資料檔的過程沒有完成。\n原本的資料檔沒有任何改變，資料都還在。\n\n'
+                '原因：' + type(exc).__name__ + '：' + str(exc) + '\n\n'
+                '程式會先結束。排除問題（例如隨身碟空間不夠、被拔掉）之後再開一次，會自動重新轉換。',
+                parent=self.root)
+            return False
+        busy.destroy()
+        lines = ['資料已經升級成 ' + VERSION + ' 的格式。', '',
+                 '・' + str(report['pictures']) + ' 張筆記圖片與角色照片，搬到了 data\\images 資料夾。']
+        if report.get('backup'):
+            lines += ['・升級前的完整資料檔另外存了一份：', str(report['backup']),
+                      '  這一份不會被自動刪除；用舊版程式或「還原備份」都打得開。']
+        if self.vault.backup_error is not None:
+            lines += ['', '（今天的每日備份沒有成功：' + str(self.vault.backup_error) + '）']
+        messagebox.showinfo('升級完成', '\n'.join(lines), parent=self.root)
+        return True
+
+    def clean_pictures_quietly(self):
+        """清理 data/images 裡沒人用的圖片（Vault.clean_unused_pictures），一天最多一次，不顯示任何訊息。
+
+        回傳刪了幾個；今天已經清過、無法確定（例如有自動備份讀不出來）或出錯時回傳 None。
+        出錯只寫進錯誤記錄檔。確實檢查過才記下日期，無法確定的話下次開啟會再試。
+        """
+        if self.data is None:
+            return None
+        today = now().strftime('%Y-%m-%d')
+        if self.settings.get('picture_cleanup') == today:
+            return None
+        try:
+            removed = self.vault.clean_unused_pictures()
+        except Exception as exc:
+            log_exception(exc, self.sensitive_strings())
+            return None
+        if removed is not None:
+            self.settings['picture_cleanup'] = today
+            save_settings(self.settings)
+        return removed
+
     # ----------------------------------------------------------------- 存檔與安全網
 
     def save(self):
@@ -2078,30 +3081,40 @@ class App:
             '儲存失敗',
             '無法寫入資料檔：\n' + str(VAULT) + '\n原因：' + str(exc)
             + '\n\n剛才的修改還在程式裡，但還沒有寫入磁碟。'
-            + '\n要先把目前的資料另存到其他位置嗎？（加密檔，主密碼相同）',
+            + '\n要先把目前的資料另存到其他位置嗎？（備份壓縮檔：資料檔是加密的、主密碼相同，圖片一起帶走）',
             parent=self.root)
         while wanted:
             path = filedialog.asksaveasfilename(
-                parent=self.root, defaultextension='.roenc',
-                initialfile='RO緊急另存_' + now().strftime('%Y%m%d_%H%M') + '.roenc',
-                filetypes=[('加密資料', '*.roenc')])
+                parent=self.root, defaultextension='.zip',
+                initialfile='RO緊急另存_' + now().strftime('%Y%m%d_%H%M') + '.zip',
+                filetypes=[('備份壓縮檔', '*.zip'), ('只有資料檔（不含圖片）', '*.roenc')])
             if not path:
                 return False
             try:
-                self.vault.dump_to(path)
+                _added, problems = self.vault.dump_to(path)
             except Exception as error:
                 wanted = messagebox.askyesno(
                     '另存失敗', '無法寫入：\n' + str(path) + '\n原因：' + str(error) + '\n\n要換一個位置再試嗎？',
                     parent=self.root)
                 continue
+            kind = ('完整的備份（加密的資料檔加上圖片）' if Path(path).suffix.lower() == '.zip'
+                    else '加密的資料檔（不含圖片，圖片仍在 data\\images）')
             messagebox.showinfo(
                 '已另存',
                 '目前的資料已另存到：\n' + str(path)
-                + '\n\n這是完整的加密資料檔。排除問題（例如磁碟已滿、隨身碟被拔除）之後，'
-                + '可以用「還原備份」把它讀回來。',
+                + '\n\n這是' + kind + '。排除問題（例如磁碟已滿、隨身碟被拔除）之後，'
+                + '可以用「還原備份」把它讀回來。' + self._picture_problem_note(problems),
                 parent=self.root)
             return True
         return False
+
+    @staticmethod
+    def _picture_problem_note(problems):
+        """組出「有幾張圖片沒有放進備份」的提醒；全部都有放進去時回傳空字串。"""
+        if not problems:
+            return ''
+        return ('\n\n注意：有 ' + str(len(problems)) + ' 張圖片找不到或已經損毀，沒有放進備份'
+                '（畫面上那些位置會顯示「圖片遺失」或「無法顯示」）。')
 
     def backup_before(self, tag):
         """操作前備份（呼叫 Vault.backup_before）。失敗只提醒、不中斷操作；回傳備份是否成功。"""
@@ -2168,6 +3181,10 @@ class App:
             closed += 1
         return closed
 
+    def place_child(self, win, size=None):
+        """把子視窗（例如表格編輯器）放到主視窗的正中央、不跑出螢幕（見 place_window），回傳 (x, y)。"""
+        return place_window(win, self.root, size)
+
     def open_table_editor(self, table):
         """開啟某張表格的編輯器並回傳它；已經開著時只把原本的視窗拉到前面，不會開第二個（D-07）。"""
         existing = self.find_table_editor(table)
@@ -2219,55 +3236,67 @@ class App:
     def build(self):
         """建立主視窗的外觀：配色與字型、標題列、右上角的按鈕、六個分頁與狀態列。"""
         # 乾燥玫瑰 × 奶油鉑金：Tk 的 ttk 控制項使用仿透光的淺色層次。
+        # v2.9 字體整體放大一級（BASE_SIZE）；輸入框、下拉選單與小對話框用的是 Tk 的具名字型，也一起放大。
         rose='#e7c5cc'; paper='#fffaf5'; ink='#65535b'; platinum='#c8b7a5'
+        set_named_fonts(self.root)
         style=ttk.Style(self.root);style.theme_use('clam')
-        style.configure('.',font=('Microsoft JhengHei UI',11),background=paper,foreground=ink)
+        style.configure('.',font=(UI_FONT,BASE_SIZE),background=paper,foreground=ink)
         style.configure('TFrame',background=paper)
         style.configure('TLabel',background=paper,foreground=ink)
-        style.configure('TButton',padding=(14,10),background='#f7e9e9',foreground='#6b4e5b',borderwidth=1,relief='flat',bordercolor='#d7c0b9',lightcolor='#fffdf9',darkcolor='#d7c0b9')
+        style.configure('TButton',padding=(13,8),background='#f7e9e9',foreground='#6b4e5b',borderwidth=1,relief='flat',bordercolor='#d7c0b9',lightcolor='#fffdf9',darkcolor='#d7c0b9')
         style.map('TButton',background=[('active','#f0d9df'),('pressed','#e7c4ce')])
-        style.configure('Accent.TButton',background='#e9c9d0',foreground='#65424f',font=('Microsoft JhengHei UI',11,'bold'),bordercolor='#cbb7a5')
+        style.configure('Accent.TButton',background='#e9c9d0',foreground='#65424f',font=(UI_FONT,BASE_SIZE,'bold'),bordercolor='#cbb7a5')
         style.map('Accent.TButton',background=[('active','#f0d4db')])
-        style.configure('TNotebook',background='#f5e9e9',borderwidth=0,tabmargins=(10,7,0,0))
-        style.configure('TNotebook.Tab',padding=(19,15),background='#efe0e1',foreground='#765d65',font=('Microsoft JhengHei UI',11,'bold'))
+        # 筆記編輯工具列的樣式按鈕：游標所在（或選取）的文字已經有這個樣式時，按鈕換成「已套用」的顏色。
+        style.configure('StyleOn.TButton',background='#d9a3b4',foreground='#4f2f3c',bordercolor='#9e6b7a',relief='sunken')
+        style.map('StyleOn.TButton',background=[('active','#e0b2c0')])
+        style.configure('TNotebook',background='#f5e9e9',borderwidth=0,tabmargins=(10,6,0,0))
+        style.configure('TNotebook.Tab',padding=(18,11),background='#efe0e1',foreground='#765d65',font=(UI_FONT,BASE_SIZE,'bold'))
         style.map('TNotebook.Tab',background=[('selected',paper),('active','#f8edef')],foreground=[('selected','#9d6478')])
-        style.configure('Treeview',background='#fffdfb',fieldbackground='#fffdfb',foreground=ink,rowheight=41,borderwidth=0,font=('Microsoft JhengHei UI',11))
-        style.configure('Treeview.Heading',background='#f0e1e1',foreground='#765d65',padding=(1,13),font=('Microsoft JhengHei UI',11,'bold'),relief='flat')
+        style.configure('Treeview',background='#fffdfb',fieldbackground='#fffdfb',foreground=ink,rowheight=40,borderwidth=0,font=(UI_FONT,BASE_SIZE))
+        style.configure('Treeview.Heading',background='#f0e1e1',foreground='#765d65',padding=(1,10),font=(UI_FONT,BASE_SIZE,'bold'),relief='flat')
+        style.configure('Compact.Treeview',rowheight=32)
+        style.map('Treeview.Heading',background=[('active','#ead3d7')])
         style.map('Treeview',background=[('selected','#eed0d8')],foreground=[('selected','#593b48')])
-        style.configure('TEntry',padding=7,fieldbackground='#fffdfa')
-        style.configure('TCombobox',padding=6,fieldbackground='#fffdfa')
+        style.configure('TEntry',padding=6,fieldbackground='#fffdfa')
+        style.configure('TCombobox',padding=5,fieldbackground='#fffdfa')
         style.configure('TScrollbar',background='#edd9dc',troughcolor='#fff8f6')
-        style.configure('Move.TButton',padding=(4,6),font=('Segoe UI Symbol',13))
-        style.configure('Status.TLabel',background='#efe1e2',foreground='#765d65',padding=(16,10))
-        header=tk.Frame(self.root,bg='#f1dfe1',height=105,highlightbackground='#c8b7a5',highlightthickness=2)
+        style.configure('Move.TButton',padding=(4,5),font=('Segoe UI Symbol',BASE_SIZE+2))
+        style.configure('Status.TLabel',background='#efe1e2',foreground='#765d65',padding=(16,8))
+        header=tk.Frame(self.root,bg='#f1dfe1',height=92,highlightbackground='#c8b7a5',highlightthickness=2)
         header.pack(fill='x');header.pack_propagate(False)
-        title=tk.Frame(header,bg='#f1dfe1');title.pack(side='left',padx=22,pady=13)
-        tk.Label(title,text='✦  RO 冒險筆記',font=('Microsoft JhengHei UI',22,'bold'),bg='#f1dfe1',fg='#885d70').pack(anchor='w')
-        tk.Label(title,text='RO 冒險資料管理  ·  '+VERSION,font=('Segoe UI',9),bg='#f1dfe1',fg='#967b81').pack(anchor='w',pady=(2,0))
-        actions=ttk.Frame(header);actions.pack(side='right',padx=18,pady=24)
+        title=tk.Frame(header,bg='#f1dfe1');title.pack(side='left',padx=22,pady=9)
+        tk.Label(title,text='✦  RO 冒險筆記',font=(UI_FONT,22,'bold'),bg='#f1dfe1',fg='#885d70').pack(anchor='w')
+        tk.Label(title,text='RO 冒險資料管理  ·  '+VERSION,font=('Segoe UI',10),bg='#f1dfe1',fg='#967b81').pack(anchor='w',pady=(1,0))
+        actions=ttk.Frame(header);actions.pack(side='right',padx=18,pady=18)
         ttk.Button(actions,text='變更主密碼',command=self.change_master_password).pack(side='right',padx=4)
         ttk.Button(actions,text='備份資料',command=self.backup).pack(side='right',padx=4)
         ttk.Button(actions,text='還原備份',command=self.restore).pack(side='right',padx=4)
-        self.nb=ttk.Notebook(self.root);self.nb.pack(fill='both',expand=True,padx=16,pady=(14,8))
+        self.nb=ttk.Notebook(self.root);self.nb.pack(fill='both',expand=True,padx=16,pady=(10,6))
         self.pages={}
         for name in ('冒險總覽','角色資料','貓貓航空﹉∥','遊戲筆記','帳號管理'):
-            frame=ttk.Frame(self.nb,padding=23);self.nb.add(frame,text={'冒險總覽':'✧ 冒險總覽','帳號管理':'✦ 帳號管理','角色資料':'♜ 角色資料','遊戲筆記':'✎ 遊戲筆記','貓貓航空﹉∥':'✈ 貓貓航空﹉∥'}[name]);self.pages[name]=frame
+            frame=ttk.Frame(self.nb,padding=(22,16));self.nb.add(frame,text={'冒險總覽':'✧ 冒險總覽','帳號管理':'✦ 帳號管理','角色資料':'♜ 角色資料','遊戲筆記':'✎ 遊戲筆記','貓貓航空﹉∥':'✈ 貓貓航空﹉∥'}[name]);self.pages[name]=frame
         self.status=tk.StringVar(value='✦ 本機加密資料庫   ·   主密碼保護已啟用   ·   不連線、不自動登入遊戲')
-        ttk.Label(self.root,textvariable=self.status,style='Status.TLabel',anchor='w').pack(fill='x')
+        ttk.Label(self.root,textvariable=self.status,style='Status.TLabel',anchor='w').pack(fill='x',side='bottom',before=self.nb)  # 狀態列先排進版面（貼在最下面），視窗變矮時才不會被分頁擠掉（v2.9）
         self.account_page();self.character_page();self.notes_page();self.airline_page();self.dashboard_page();self.nb.bind('<<NotebookTabChanged>>',self.tab_changed)
 
-    def tree(self, parent, cols, widths=None, selectmode='browse'):
+    def tree(self, parent, cols, widths=None, selectmode='browse', sort_key=None):
         """建立一個帶垂直捲軸的清單（Treeview）並回傳；cols 是欄位標題，widths 是各欄寬度。
 
         selectmode 預設是單選（'browse'），沒有特別指定的清單都不受影響；
         可以批量操作的清單傳 'extended'（Ctrl／Shift 加滑鼠點選多筆，Ctrl+A 全選，規格第 10 節）。
+        sort_key 有給時（SORT_DEFAULTS 裡的名稱），點欄位標題就照那一欄排序，再點一次反過來（v2.9）。
         """
         frame = ttk.Frame(parent)
-        frame.pack(fill='both', expand=True, pady=8)
+        frame.pack(fill='both', expand=True, pady=6)
         tree = ttk.Treeview(frame, columns=cols, show='headings', selectmode=selectmode)
+        if sort_key is not None:
+            self.sort_columns[sort_key] = (tree, list(cols))
         for position, column in enumerate(cols):
             # 標題與內容都靠左，欄位標題才會對齊下面的資料
             tree.heading(column, text=column, anchor='w')
+            if sort_key is not None:
+                tree.heading(column, command=lambda name=column: self.sort_by(sort_key, name))
             tree.column(column, width=(widths[position] if widths else 150), minwidth=70, anchor='w')
         scroll = ttk.Scrollbar(frame, orient='vertical', command=tree.yview)
         tree.configure(yscrollcommand=scroll.set)
@@ -2277,6 +3306,44 @@ class App:
             tree.bind('<Control-a>', lambda event: self.select_all_rows(tree))
             tree.bind('<Control-A>', lambda event: self.select_all_rows(tree))
         return tree
+
+    # ----------------------------------------------------------------- 清單排序（v2.9）
+
+    # 各清單排序方式改變之後，要呼叫哪一個方法重新整理。
+    SORT_REFRESH = {'accounts': 'refresh_accounts', 'characters': 'refresh_characters',
+                    'routes': 'refresh_airline', 'library': 'refresh_notes'}
+
+    def sort_by(self, key, column):
+        """點了清單 key 的欄位標題 column：改成照這一欄排序（已經是這一欄時反過來），記住並重新整理。
+
+        只改畫面上的順序，資料的順序（以及冒險總覽卡片的順序）不動。回傳新的排序方式 (欄位標題, 是否反向)。
+        排序方式寫進 data/settings.json；寫不進去也照樣排序，只是下次開啟不會記得。
+        """
+        current = self.sort_state.get(key)
+        descending = (not current[1]) if current and current[0] == column else False
+        self.sort_state[key] = (column, descending)
+        self.settings['sort'] = {name: [state[0], state[1]] for name, state in self.sort_state.items() if state}
+        save_settings(self.settings)
+        getattr(self, self.SORT_REFRESH[key])()
+        return self.sort_state[key]
+
+    def arrange_rows(self, key, rows):
+        """照清單 key 目前的排序方式排好 rows（[(代號, 顯示值, 資料物件), ...]），並更新欄位標題上的 ▲ ▼。
+
+        沒有排序（照資料的順序）時原樣回傳。代號不變，所以選取、修改、刪除仍然作用在同一筆資料。
+        """
+        tree, cols = self.sort_columns.get(key, (None, []))
+        state = self.sort_state.get(key)
+        if state and state[0] not in cols:
+            state = None
+        if tree is not None:
+            for column in cols:
+                tree.heading(column, text=heading_text(column, state))
+        if not state:
+            return list(rows)
+        tiebreak = SORT_TIEBREAK.get(key)
+        tie_position = cols.index(tiebreak) if tiebreak in cols else None
+        return sort_rows(rows, cols.index(state[0]), state[1], tie_position)
 
     # ----------------------------------------------------------------- 清單的選取
 
@@ -2431,37 +3498,42 @@ class App:
     def account_page(self):
         """建立「帳號管理」分頁：工具列、帳號清單，以及所選帳號旗下的角色清單。"""
         p = self.pages['帳號管理']
-        ttk.Label(p, text='✦  冒險者帳號簿', font=('Microsoft JhengHei UI', 17, 'bold')).pack(anchor='w', pady=(0, 8))
+        ttk.Label(p, text='✦  冒險者帳號簿', font=(UI_FONT, 18, 'bold')).pack(anchor='w', pady=(0, 6))
         ttk.Label(p, text='一組帳密可連結多隻角色；選取帳號可查看旗下角色。清單不顯示密碼。'
-                          '按住 Ctrl 或 Shift 可以選取多筆，一次刪除。').pack(anchor='w', pady=(0, 10))
+                          'Ctrl 或 Shift 可多選；點欄位標題可排序。').pack(anchor='w', pady=(0, 6))
         bar = ttk.Frame(p)
-        bar.pack(fill='x', pady=8)
+        bar.pack(fill='x', pady=6)
         buttons = [('新增帳號', self.add_account), ('修改', self.edit_account), ('刪除', self.delete_account),
                    ('複製帳號', lambda: self.copy_account(False)), ('複製密碼', lambda: self.copy_account(True))]
         for label, action in buttons:
             style = 'Accent.TButton' if label.startswith('新增') else 'TButton'
             ttk.Button(bar, text=label, command=action, style=style).pack(side='left', padx=4)
-        self.accounts_tree = self.tree(p, ['暱稱', '登入帳號', '角色數', '備註'], [170, 240, 100, 350],
-                                       selectmode='extended')
+        self.accounts_tree = self.tree(p, ['暱稱', '登入帳號', '角色數', '備註'], [180, 250, 100, 350],
+                                       selectmode='extended', sort_key='accounts')
         self.accounts_tree.bind('<<TreeviewSelect>>', self.show_account_characters)
         self.accounts_tree.bind(
             '<Double-1>', lambda e: self.edit_account() if self.accounts_tree.identify_row(e.y) else None)
-        ttk.Label(p, text='所選帳號的角色', font=('Microsoft JhengHei UI', 13, 'bold')).pack(anchor='w', pady=(12, 4))
-        self.account_characters = ttk.Treeview(p, columns=('角色', '職業', '等級'), show='headings', height=5)
+        # 下方的「所選帳號的角色」先排進版面（貼在底部），視窗變矮時才不會被上面的清單擠出去。
+        lower = ttk.Frame(p)
+        lower.pack(side='bottom', fill='x')
+        ttk.Label(lower, text='所選帳號的角色', font=(UI_FONT, 14, 'bold')).pack(anchor='w', pady=(8, 4))
+        self.account_characters = ttk.Treeview(lower, columns=('角色', '職業', '等級'), show='headings', height=3,
+                                               style='Compact.Treeview')
         for col in ('角色', '職業', '等級'):
             self.account_characters.heading(col, text=col, anchor='w')
-            self.account_characters.column(col, width=180, anchor='w')
-        self.account_characters.pack(fill='x', pady=(0, 8))
+            self.account_characters.column(col, width=190, anchor='w')
+        self.account_characters.pack(fill='x', pady=(0, 4))
+        self.accounts_tree.master.pack_configure(after=lower)
         self.refresh_accounts()
 
     def refresh_accounts(self):
-        """重新整理帳號清單（保留原本的選取），再更新下方的旗下角色清單。"""
+        """重新整理帳號清單（照目前的排序方式，保留原本的選取），再更新下方的旗下角色清單。"""
         rows = []
         for index, account in enumerate(self.data['accounts']):
             name = account.get('name', '')
             linked = sum(c.get('account') == name for c in self.data['characters'])
             rows.append((str(index), (name, account.get('login', ''), linked, account.get('memo', '')), account))
-        self.fill_tree(self.accounts_tree, rows)
+        self.fill_tree(self.accounts_tree, self.arrange_rows('accounts', rows))
         self.show_account_characters()
 
     def show_account_characters(self, event=None):
@@ -2554,44 +3626,31 @@ class App:
     def character_page(self):
         """建立「角色資料」分頁：工具列與角色清單。"""
         p = self.pages['角色資料']
-        ttk.Label(p, text='♜  角色名冊   /   職業、等級與帳號對應', font=('Microsoft JhengHei UI', 13, 'bold')).pack(anchor='w')
+        ttk.Label(p, text='♜  角色名冊   /   職業、等級與帳號對應', font=(UI_FONT, 14, 'bold')).pack(anchor='w')
         bar = ttk.Frame(p)
-        bar.pack(fill='x', pady=8)
-        buttons = [('新增角色', self.add_character), ('修改角色', self.edit_character), ('刪除角色', self.delete_character),
-                   ('▲ 上移', lambda: self.move_selected_character(-1)),
-                   ('▼ 下移', lambda: self.move_selected_character(1))]
+        bar.pack(fill='x', pady=6)
+        buttons = [('新增角色', self.add_character), ('修改角色', self.edit_character), ('刪除角色', self.delete_character)]
         for label, action in buttons:
             style = 'Accent.TButton' if label.startswith('新增') else 'TButton'
             ttk.Button(bar, text=label, command=action, style=style).pack(side='left', padx=4)
-        ttk.Label(p, text='雙擊角色可開啟角色資料頁（含照片）。按住 Ctrl 或 Shift 可以選取多筆，一次刪除。'
-                          '選取一隻角色後按「上移」「下移」可以調整順序。').pack(anchor='w')
+        ttk.Label(p, text='雙擊角色可開啟角色資料頁（含照片）。Ctrl 或 Shift 可多選、一次刪除。'
+                          '點欄位標題可排序（再點一次反過來）。').pack(anchor='w')
         self.chars_tree = self.tree(p, ['角色名稱', '職業', 'Base 等級', 'Job 等級', '伺服器', '所屬帳號', '備註'],
-                                    [180, 120, 90, 90, 100, 140, 250], selectmode='extended')
+                                    [180, 130, 105, 100, 100, 150, 240], selectmode='extended',
+                                    sort_key='characters')
         self.chars_tree.bind('<Double-1>', self.on_character_double_click)
         self.refresh_characters()
 
-    def move_selected_character(self, step):
-        """把角色清單上選取的那一隻往上（step=-1）或往下（step=1）移一格；有移動回傳 True。
-
-        沒有選取或選取多筆時提示。順序和冒險總覽的卡片共用，所以卡片也會跟著換位置；
-        移動後仍然選取同一隻角色，可以連續按。已經在最上面或最下面時不做事。
-        """
-        index = self.pick_one(self.chars_tree, '角色', '移動')
-        if index is None:
-            return False
-        moved = self.move_character(self.data['characters'][index], step)
-        chosen = self.chars_tree.selection()
-        if chosen:
-            self.chars_tree.see(chosen[0])
-        return moved
-
     def refresh_characters(self):
-        """重新整理角色清單（保留原本的選取）。"""
+        """重新整理角色清單（照目前的排序方式，預設照「所屬帳號」；保留原本的選取）。
+
+        排序只改清單上的順序，data['characters'] 的順序（冒險總覽卡片的順序）不動。
+        """
         rows = []
         for index, character in enumerate(self.data['characters']):
             values = tuple(character.get(k, '') for k in ('name', 'job', 'base', 'joblv', 'server', 'account', 'memo'))
             rows.append((str(index), values, character))
-        self.fill_tree(self.chars_tree, rows)
+        self.fill_tree(self.chars_tree, self.arrange_rows('characters', rows))
 
     def validate_character(self, fields, index=None):
         """檢查角色表單，回傳錯誤訊息或 None。index 是正在修改的角色位置，新增時為 None。
@@ -2620,8 +3679,9 @@ class App:
         修改是「合併更新」（D-05）：角色上表單以外的鍵原樣保留；
         名稱有變時，航點的角色名稱會跟著改（規則同 v2.4）。
 
-        照片（規格第 11 節）：fields 裡沒有 photo 這個鍵時，照片原樣保留（編輯其他欄位不會遺失照片）；
-        有給字串就換成新照片；給 None 或空字串表示「移除照片」，photo 與 photo_thumb 兩個鍵都會刪掉。
+        照片（規格第 11 節）：fields 裡沒有照片的鍵時，照片原樣保留（編輯其他欄位不會遺失照片）；
+        photo_file 有給檔名就換成新照片（舊格式的 photo、photo_thumb 一併拿掉）；
+        照片的大圖鍵（photo_file 或舊的 photo）給 None 或空字串表示「移除照片」，所有照片的鍵都會刪掉。
         """
         error = self.validate_character(fields, index)
         if error:
@@ -2631,6 +3691,9 @@ class App:
         dropped = [key for key in PHOTO_KEYS if key in fields and not fields[key]]
         for key in dropped:
             del fields[key]
+        if fields.get('photo_file'):
+            # 換成新照片（v2.9 的圖片檔）：舊格式的照片鍵不再需要。
+            dropped.extend(key for key in PHOTO_FILE_KEYS.values() if key not in fields)
         characters = self.data['characters']
         if index is None:
             character = fields
@@ -2641,8 +3704,8 @@ class App:
             old_name = character.get('name', '')
             records.rename_character(self.data, old_name, fields['name'])
             records.merge_record(character, fields)
-        if 'photo' in dropped:
-            # 移除照片：沒有大圖就不留縮圖，兩個鍵一起刪掉。
+        if 'photo_file' in dropped or ('photo' in dropped and 'photo_file' not in fields):
+            # 移除照片：沒有大圖就不留縮圖，新舊格式的鍵一起刪掉。
             remove_photo(character)
         for key in dropped:
             character.pop(key, None)
@@ -2680,9 +3743,9 @@ class App:
         old = old or {'server': '查爾斯'}
         owner = parent if parent is not None else self.root
         win = tk.Toplevel(owner)
+        win.withdraw()
         win.title('角色資料｜職業選擇')
         win.transient(owner)
-        win.grab_set()
         win.resizable(False, False)
         win.columnconfigure(1, weight=1)
         entries = {}
@@ -2753,7 +3816,9 @@ class App:
             caption = '尚未設定照片'
             if data:
                 try:
-                    image = photo_image_from_b64(data, (FORM_PREVIEW_SIDE, FORM_PREVIEW_SIDE), win)
+                    image = photo_image_from_ref(data, (FORM_PREVIEW_SIDE, FORM_PREVIEW_SIDE), win)
+                except ImageMissing:
+                    caption = '照片遺失'
                 except Exception:
                     # 原本的照片資料解不開：顯示佔位圖樣，資料本身不動。
                     caption = '照片無法顯示'
@@ -2761,11 +3826,14 @@ class App:
             photo_note.configure(text=choice.describe())
 
         def use_picture(source):
-            """把選到的圖片設成新照片；圖片有問題（太大、損毀、不是圖片）時顯示原因，原本的照片不變。"""
+            """把選到的圖片設成新照片；圖片有問題（太大、損毀、不是圖片）或存不進去時顯示原因，原本的照片不變。"""
             try:
                 choice.choose(source)
             except ValueError as exc:
                 messagebox.showerror('圖片錯誤', '無法使用這張圖片：\n' + str(exc), parent=win)
+                return False
+            except OSError as exc:
+                messagebox.showerror('圖片錯誤', '無法把照片存進 data\\images：\n' + str(exc), parent=win)
                 return False
             show_preview()
             return True
@@ -2827,9 +3895,10 @@ class App:
             result.append(d)
             win.destroy()
 
-        ttk.Button(win, text='取消', command=win.destroy).grid(row=11, column=0, padx=14, pady=15)
-        ttk.Button(win, text='儲存', command=submit, style='Accent.TButton').grid(row=11, column=1, padx=14, pady=15, sticky='e')
+        ttk.Button(win, text='取消', command=win.destroy).grid(row=11, column=0, padx=14, pady=12)
+        ttk.Button(win, text='儲存', command=submit, style='Accent.TButton').grid(row=11, column=1, padx=14, pady=12, sticky='e')
         win.bind('<Escape>', lambda _: win.destroy())
+        show_window(win, self.root)
         entries['name'].focus_set()
         self.root.wait_window(win)
         return result[0] if result else None
@@ -2924,9 +3993,9 @@ class App:
     def notes_page(self):
         """建立「遊戲筆記」分頁：工具列、搜尋列、左側的範圍與分類篩選、右側的筆記與表格清單。"""
         p = self.pages['遊戲筆記']
-        ttk.Label(p, text='✧  冒險圖書館  /  圖文筆記與自訂表格', font=('Microsoft JhengHei UI', 16, 'bold')).pack(anchor='w', pady=(0, 12))
+        ttk.Label(p, text='✧  冒險圖書館  /  圖文筆記與自訂表格', font=(UI_FONT, 17, 'bold')).pack(anchor='w', pady=(0, 8))
         toolbar = ttk.Frame(p)
-        toolbar.pack(fill='x', pady=(0, 10))
+        toolbar.pack(fill='x', pady=(0, 8))
         buttons = [('新增筆記', self.add_note), ('新增表格', self.add_table),
                    ('修改表格', self.edit_table), ('刪除選取', self.delete_library_item), ('管理分類', self.manage_categories)]
         for label, cmd in buttons:
@@ -2937,27 +4006,27 @@ class App:
         ttk.Label(findbar, text='搜尋標題、分類、內文：').pack(side='left')
         self.library_query = tk.StringVar()
         self.library_query.trace_add('write', lambda *_: self.refresh_notes())
-        ttk.Entry(findbar, textvariable=self.library_query, width=48).pack(side='left', padx=8)
-        ttk.Label(findbar, text='雙擊開啟；Ctrl／Shift 可多選', foreground='#9b7782').pack(side='left', padx=8)
+        ttk.Entry(findbar, textvariable=self.library_query, width=40).pack(side='left', padx=8)
+        ttk.Label(findbar, text='雙擊開啟；可多選；點標題排序', foreground='#9b7782').pack(side='left', padx=8)
         content = ttk.Frame(p)
         content.pack(fill='both', expand=True)
         sidebar = ttk.Frame(content, width=190)
         sidebar.pack(side='left', fill='y', padx=(0, 12))
         sidebar.pack_propagate(False)
-        ttk.Label(sidebar, text='分類篩選', font=('Microsoft JhengHei UI', 12, 'bold')).pack(anchor='w', pady=(0, 7))
+        ttk.Label(sidebar, text='分類篩選', font=(UI_FONT, BASE_SIZE + 1, 'bold')).pack(anchor='w', pady=(0, 7))
         self.library_scope = tk.StringVar(value=ALL_SCOPE)
-        scope = ttk.Combobox(sidebar, textvariable=self.library_scope, values=[ALL_SCOPE, '筆記', '表格'], state='readonly', width=17)
+        scope = ttk.Combobox(sidebar, textvariable=self.library_scope, values=[ALL_SCOPE, '筆記', '表格'], state='readonly', width=15)
         scope.pack(fill='x', pady=(0, 8))
         scope.bind('<<ComboboxSelected>>', lambda e: self.refresh_notes())
-        self.category_list = tk.Listbox(sidebar, font=('Microsoft JhengHei UI', 11), bg='#fff9f6', fg='#765661',
+        self.category_list = tk.Listbox(sidebar, font=(UI_FONT, BASE_SIZE), bg='#fff9f6', fg='#765661',
                                         selectbackground='#e8cbd2', relief='flat', highlightthickness=1,
                                         highlightbackground='#d8c3ba', exportselection=False)
         self.category_list.pack(fill='both', expand=True)
         self.category_list.bind('<<ListboxSelect>>', lambda e: self.refresh_notes())
         main = ttk.Frame(content)
         main.pack(side='left', fill='both', expand=True)
-        self.library_tree = self.tree(main, ['類型', '分類', '名稱', '內容摘要／欄位'], [90, 145, 220, 510],
-                                      selectmode='extended')
+        self.library_tree = self.tree(main, ['類型', '分類', '名稱', '內容摘要／欄位'], [90, 150, 230, 500],
+                                      selectmode='extended', sort_key='library')
         self.library_tree.bind('<Double-1>', lambda e: self.open_library_item() if self.library_tree.identify_row(e.y) else None)
         self.library_index = {}
         self.refresh_notes()
@@ -3000,7 +4069,7 @@ class App:
                 iid = f'{key}:{i}'
                 self.library_index[iid] = (key, i)
                 rows.append((iid, (LIBRARY_LABELS[key], category, name, body.replace('\n', ' ')[:110]), item))
-        self.fill_tree(self.library_tree, rows)
+        self.fill_tree(self.library_tree, self.arrange_rows('library', rows))
 
     def reveal_library_item(self, key, index):
         """讓指定的筆記或表格出現在清單上並選取它（D-16）。key 是 'notes' 或 'tables'。
@@ -3058,12 +4127,12 @@ class App:
 
     def manage_categories(self):
         """開啟「管理分類」視窗：筆記分類與表格分類分開新增、重新命名、刪除。"""
-        w=tk.Toplevel(self.root);w.title('管理分類');w.geometry('470x470');w.transient(self.root)
+        w=tk.Toplevel(self.root);w.withdraw();w.title('管理分類');w.transient(self.root)
         ttk.Label(w,text='筆記分類與表格分類分開管理',padding=12).pack(anchor='w')
         kindvar=tk.StringVar(value='筆記')
         kindbox=ttk.Combobox(w,textvariable=kindvar,values=['筆記','表格'],state='readonly')
         kindbox.pack(fill='x',padx=12,pady=6)
-        lb=tk.Listbox(w,font=('Microsoft JhengHei UI',11));lb.pack(fill='both',expand=True,padx=12,pady=6)
+        lb=tk.Listbox(w,font=(UI_FONT,BASE_SIZE));lb.pack(fill='both',expand=True,padx=12,pady=6)
         def kind():
             """回傳目前管理的是哪一類：'notes' 或 'tables'。"""
             return 'notes' if kindvar.get()=='筆記' else 'tables'
@@ -3115,9 +4184,11 @@ class App:
                 legacy=self.data.setdefault('library_categories',[])
                 if old in legacy:legacy.remove(old)
             self.save();reload();self.refresh_notes()
-        bar=ttk.Frame(w);bar.pack(pady=10)
+        bar=ttk.Frame(w);bar.pack(side='bottom',pady=10);lb.pack_configure(after=bar)
         for label,cmd in [('新增',add),('重新命名',rename),('刪除',delete)]:ttk.Button(bar,text=label,command=cmd).pack(side='left',padx=4)
         reload()
+        # 管理分類不是強制回應的視窗（v2.8 就是這樣），只是放到主視窗正中央。
+        show_window(w,self.root,size=(480,480),modal=False)
 
     def make_rich_window(self, old=None, readonly=False, on_edit=None):
         """開啟筆記視窗：readonly 為 True 是閱讀（不等待），否則是編輯（等使用者儲存或取消）。
@@ -3128,9 +4199,9 @@ class App:
         """
         old = old or {}
         w = tk.Toplevel(self.root)
+        w.withdraw()
         w.title(('閱讀' if readonly else '編輯') + '筆記 · ' + old.get('title', '新筆記'))
-        w.geometry('920x720')
-        w.minsize(700, 520)
+        w.minsize(880, 500)
         w.transient(self.root)
         head = ttk.Frame(w, padding=12)
         head.pack(fill='x')
@@ -3149,23 +4220,23 @@ class App:
         footer.pack(side='bottom', fill='x')
         editor_frame = ttk.Frame(w, padding=(12, 5))
         editor_frame.pack(fill='both', expand=True)
-        body = tk.Text(editor_frame, wrap='word', undo=True, font=('Microsoft JhengHei UI', 12), bg='#fffaf7',
+        body = tk.Text(editor_frame, wrap='word', undo=True, font=(UI_FONT, BODY_SIZE), bg='#fffaf7',
                        fg='#5d4d55', padx=16, pady=14, spacing1=3, spacing3=6)
         sc = ttk.Scrollbar(editor_frame, command=body.yview)
         body.configure(yscrollcommand=sc.set)
         body.pack(side='left', fill='both', expand=True)
         sc.pack(side='right', fill='y')
-        body.tag_configure('bold', font=('Microsoft JhengHei UI', 12, 'bold'))
-        body.tag_configure('heading', font=('Microsoft JhengHei UI', 17, 'bold'), foreground='#986777')
-        body.tag_configure('rose', foreground='#b36e86')
+        configure_note_styles(body)
         note_body = NoteBody(body)
 
         def add_image(source):
-            """插入一張新圖片；圖片有問題（太大、損毀、不是圖片）時顯示原因。"""
+            """插入一張新圖片；圖片有問題（太大、損毀、不是圖片）或存不進 data\\images 時顯示原因。"""
             try:
                 note_body.insert_new_image(source)
             except ValueError as exc:
                 messagebox.showerror('圖片錯誤', str(exc), parent=w)
+            except OSError as exc:
+                messagebox.showerror('圖片錯誤', '無法把圖片存進 data\\images：\n' + str(exc), parent=w)
 
         def add_file():
             """「插入圖片」按鈕：選一個圖片檔插入。"""
@@ -3187,6 +4258,9 @@ class App:
                 try:
                     note_body.insert_new_image(clip[0])
                     return 'break'
+                except OSError as exc:
+                    messagebox.showerror('圖片錯誤', '無法把圖片存進 data\\images：\n' + str(exc), parent=w)
+                    return 'break'
                 except ValueError as exc:
                     if event is None:
                         messagebox.showerror('圖片錯誤', str(exc), parent=w)
@@ -3196,22 +4270,36 @@ class App:
                 messagebox.showinfo('提示', '剪貼簿裡沒有圖片。請先截圖或複製一張圖片。', parent=w)
             return None
 
-        def format_selection(tag):
-            """把選取的文字加上或拿掉一種樣式（粗體、大標題、玫瑰色）。"""
+        style_buttons = {}
+
+        def show_style_state(event=None):
+            """依游標所在（或選取）的文字更新樣式按鈕：已經有那種樣式的按鈕顯示成「已套用」。"""
             try:
-                a, b = body.index('sel.first'), body.index('sel.last')
+                active = note_body.active_styles()
+                for tag, button in style_buttons.items():
+                    button.configure(style='StyleOn.TButton' if tag in active else 'TButton')
             except tk.TclError:
-                return
-            if tag in body.tag_names(a):
-                body.tag_remove(tag, a, b)
-            else:
-                body.tag_add(tag, a, b)
+                pass
+
+        def format_selection(tag):
+            """套用或拿掉一種樣式（見 NoteBody.toggle_style），然後更新按鈕狀態。回傳 'break' 給快捷鍵用。"""
+            note_body.toggle_style(tag)
+            show_style_state()
+            return 'break'
 
         if not readonly:
-            buttons = [('粗體', lambda: format_selection('bold')), ('大標題', lambda: format_selection('heading')),
-                       ('玫瑰色', lambda: format_selection('rose')), ('插入圖片', add_file), ('貼上截圖', paste_image)]
-            for label, cmd in buttons:
+            for tag, label, _keys in NOTE_STYLE_BUTTONS:
+                button = ttk.Button(tools, text=label, command=lambda name=tag: format_selection(name))
+                button.pack(side='left', padx=3)
+                style_buttons[tag] = button
+            ttk.Separator(tools, orient='vertical').pack(side='left', fill='y', padx=8, pady=4)
+            for label, cmd in (('插入圖片', add_file), ('貼上截圖', paste_image)):
                 ttk.Button(tools, text=label, command=cmd).pack(side='left', padx=3)
+            for tag, _label, keys in NOTE_STYLE_BUTTONS:
+                for key in keys:
+                    body.bind(key, lambda event, name=tag: format_selection(name))
+            for sequence in ('<<Selection>>', '<KeyRelease>', '<ButtonRelease-1>'):
+                body.bind(sequence, show_style_state, add='+')
             body.bind('<Control-v>', paste_image)
             body.bind('<Control-V>', paste_image)
         else:
@@ -3248,8 +4336,11 @@ class App:
             ttk.Label(footer, text='Ctrl+S 也可以儲存').pack(side='left', padx=5)
             w.bind('<Control-s>', lambda event: save_note())
             w.bind('<Control-S>', lambda event: save_note())
+        # 放到主視窗正中央再顯示（v2.9）；螢幕比較矮時視窗會自動縮到放得下。
+        show_window(w, self.root, size=NOTE_WINDOW_SIZE, modal=not readonly)
         if not readonly:
-            w.grab_set()
+            show_style_state()
+            body.focus_set()
             self.root.wait_window(w)
         return result[0] if result else None
 
@@ -3487,9 +4578,9 @@ class App:
     def airline_page(self):
         """建立「貓貓航空」分頁：航空帳號選擇、搜尋列、工具列與航點清單。"""
         p = self.pages['貓貓航空﹉∥']
-        ttk.Label(p, text='✈  貓貓航空﹉∥   /   傳送航線管理', font=('Microsoft JhengHei UI', 15, 'bold')).pack(anchor='w')
+        ttk.Label(p, text='✈  貓貓航空﹉∥   /   傳送航線管理', font=(UI_FONT, 16, 'bold')).pack(anchor='w')
         head = ttk.Frame(p)
-        head.pack(fill='x', pady=8)
+        head.pack(fill='x', pady=6)
         ttk.Label(head, text='固定航空帳號：').pack(side='left')
         self.air_account = tk.StringVar()
         self.air_combo = ttk.Combobox(head, textvariable=self.air_account, state='readonly', width=26)
@@ -3498,18 +4589,19 @@ class App:
         ttk.Button(head, text='複製帳號', command=lambda: self.copy_air(False)).pack(side='left', padx=3)
         ttk.Button(head, text='複製密碼', command=lambda: self.copy_air(True)).pack(side='left', padx=3)
         line = ttk.Frame(p)
-        line.pack(fill='x', pady=8)
-        ttk.Label(line, text='搜尋角色、目的地或備註：').pack(side='left')
+        line.pack(fill='x', pady=6)
+        ttk.Label(line, text='搜尋：').pack(side='left')
         self.air_search = tk.StringVar()
         self.air_search.trace_add('write', lambda *_: self.refresh_airline())
-        ttk.Entry(line, textvariable=self.air_search, width=20).pack(side='left', padx=5)
+        ttk.Entry(line, textvariable=self.air_search, width=18).pack(side='left', padx=5)
         buttons = [('新增航點', self.add_route), ('批量新增航點', self.bulk_add_routes),
                    ('修改航點', self.edit_route), ('刪除航點', self.delete_route)]
         for label, action in buttons:
             ttk.Button(line, text=label, command=action).pack(side='left', padx=3)
-        ttk.Label(p, text='一個角色可記錄多個目的地；雙擊航線即可編輯。'
-                          '按住 Ctrl 或 Shift 可以選取多筆，一次刪除。').pack(anchor='w')
-        self.air_tree = self.tree(p, ['角色名稱', '目的地', '備註'], [220, 300, 450], selectmode='extended')
+        ttk.Label(p, text='搜尋角色、目的地或備註；雙擊航線即可編輯。'
+                          'Ctrl 或 Shift 可多選、一次刪除；點欄位標題可排序。').pack(anchor='w')
+        self.air_tree = self.tree(p, ['角色名稱', '目的地', '備註'], [220, 300, 450], selectmode='extended',
+                                  sort_key='routes')
         self.air_tree.bind('<Double-1>', lambda e: self.edit_route() if self.air_tree.identify_row(e.y) else None)
         self.refresh_airline()
 
@@ -3533,7 +4625,7 @@ class App:
             visible = (r.get('pilot', ''), r.get('destination', ''), r.get('memo', ''))
             if q in ' '.join(str(v) for v in visible).casefold():
                 rows.append((str(i), visible, r))
-        self.fill_tree(self.air_tree, rows)
+        self.fill_tree(self.air_tree, self.arrange_rows('routes', rows))
 
     def copy_air(self, secret):
         """把航空帳號的登入帳號（secret 為 True 時是密碼）複製到剪貼簿。"""
@@ -3581,9 +4673,9 @@ class App:
             self.explain_no_pilots()
             return None
         win = tk.Toplevel(self.root)
+        win.withdraw()
         win.title('新增航點' if not old else '修改航點')
         win.transient(self.root)
-        win.grab_set()
         win.resizable(False, False)
         win.columnconfigure(1, weight=1)
         ttk.Label(win, text='角色名稱').grid(row=0, column=0, padx=16, pady=12, sticky='w')
@@ -3598,7 +4690,7 @@ class App:
         destination.insert(0, old.get('destination', ''))
         destination.grid(row=2, column=1, padx=16, pady=12, sticky='ew')
         ttk.Label(win, text='備註').grid(row=3, column=0, padx=16, pady=12, sticky='nw')
-        memo = tk.Text(win, width=45, height=5, wrap='word', font=('Microsoft JhengHei UI', 11), bg='#fffdfa', fg='#765d65')
+        memo = tk.Text(win, width=45, height=5, wrap='word', font=(UI_FONT, BASE_SIZE), bg='#fffdfa', fg='#765d65')
         memo.insert('1.0', old.get('memo', ''))
         memo.grid(row=3, column=1, padx=16, pady=12, sticky='ew')
         result = []
@@ -3617,6 +4709,7 @@ class App:
         ttk.Button(win, text='取消', command=win.destroy).grid(row=4, column=0, padx=16, pady=16)
         ttk.Button(win, text='儲存', command=submit, style='Accent.TButton').grid(row=4, column=1, padx=16, pady=16, sticky='e')
         win.bind('<Escape>', lambda _: win.destroy())
+        show_window(win, self.root)
         (destination if previous else cb).focus_set()
         self.root.wait_window(win)
         return result[0] if result else None
@@ -3713,9 +4806,9 @@ class App:
             return None
         airline, restricted = self.airline_restriction()
         win = tk.Toplevel(self.root)
+        win.withdraw()
         win.title('批量新增航點')
         win.transient(self.root)
-        win.grab_set()
         win.resizable(False, False)
         win.columnconfigure(1, weight=1)
         ttk.Label(win, text='角色名稱').grid(row=0, column=0, padx=16, pady=(14, 6), sticky='w')
@@ -3730,7 +4823,7 @@ class App:
             row=1, column=0, columnspan=2, padx=16, pady=(0, 6), sticky='w')
         body = ttk.Frame(win)
         body.grid(row=2, column=0, columnspan=2, padx=16, pady=4, sticky='nsew')
-        text = tk.Text(body, width=58, height=12, wrap='none', undo=True, font=('Microsoft JhengHei UI', 11),
+        text = tk.Text(body, width=58, height=12, wrap='none', undo=True, font=(UI_FONT, BASE_SIZE),
                        bg='#fffdfa', fg='#765d65')
         scroll = ttk.Scrollbar(body, orient='vertical', command=text.yview)
         text.configure(yscrollcommand=scroll.set)
@@ -3755,6 +4848,7 @@ class App:
         ttk.Button(win, text='新增', command=submit, style='Accent.TButton').grid(
             row=4, column=1, padx=16, pady=14, sticky='e')
         win.bind('<Escape>', lambda _: win.destroy())
+        show_window(win, self.root)
         (text if pilot.get() else pilot_box).focus_set()
         self.root.wait_window(win)
         return result[0] if result else None
@@ -3787,11 +4881,11 @@ class App:
         head.pack(fill='x')
         titles = ttk.Frame(head)
         titles.pack(side='left', anchor='w')
-        ttk.Label(titles, text='✧  冒險者大廳', font=('Microsoft JhengHei UI', 18, 'bold')).pack(anchor='w', pady=(0, 4))
+        ttk.Label(titles, text='✧  冒險者大廳', font=(UI_FONT, 19, 'bold')).pack(anchor='w', pady=(0, 2))
         ttk.Label(titles, text='角色卡片、帳號概況與貓貓航空快速入口').pack(anchor='w')
         self.search_box(head)
-        self.stats = ttk.Label(p, text='', font=('Microsoft JhengHei UI', 12, 'bold'))
-        self.stats.pack(anchor='w', pady=(16, 10))
+        self.stats = ttk.Label(p, text='', font=(UI_FONT, BASE_SIZE + 1, 'bold'))
+        self.stats.pack(anchor='w', pady=(10, 6))
         bar = ttk.Frame(p)
         bar.pack(fill='x', pady=5)
         ttk.Button(bar, text='＋ 新增角色', command=self.add_character, style='Accent.TButton').pack(side='left', padx=4)
@@ -3835,21 +4929,31 @@ class App:
         return 'break'
 
     def thumbnail_image(self, data):
-        """回傳角色卡片用的縮圖（PhotoImage）；沒有照片或資料解不開時回傳 None。
+        """回傳角色卡片用的縮圖（PhotoImage）；沒有照片、圖片檔不見或資料解不開時回傳 None。
 
-        依「縮圖的內容」快取（規格第 11 節）：內容相同就回傳同一個物件，重新整理時不重複解碼；
-        圖片物件留在快取裡，所以不會被回收而變成空白。解不開的資料也會記下來，不會每次重試。
+        data 是縮圖的參照（v2.9 的圖片檔名，或舊格式的 base64）。依參照快取（規格第 11 節）：
+        圖片檔名就是內容的雜湊，參照相同內容就相同，重新整理時不重複讀檔解碼；
+        圖片物件留在快取裡，所以不會被回收而變成空白。讀不到的也會記下來，不會每次重試。
         """
         if not isinstance(data, str) or not data:
             return None
         if data in self._thumb_cache:
             return self._thumb_cache[data]
         try:
-            image = photo_image_from_b64(data, (CARD_THUMB_SIDE, CARD_THUMB_SIDE), self.root)
+            image = photo_image_from_ref(data, (CARD_THUMB_SIDE, CARD_THUMB_SIDE), self.root)
         except Exception:
             image = None
         self._thumb_cache[data] = image
         return image
+
+    @staticmethod
+    def thumbnail_caption(data, image):
+        """卡片照片框沒有圖時下方的小字：圖片檔不見是「照片遺失」，解不開是「無法顯示」，沒有照片是空白。"""
+        if not data or image is not None:
+            return ''
+        if is_image_name(data) and not image_file_path(data).exists():
+            return '照片遺失'
+        return '無法顯示'
 
     def prune_thumbnail_cache(self):
         """只留目前角色還在用的縮圖：換掉或刪掉的照片不會一直佔著記憶體。回傳清掉了幾個。"""
@@ -3880,25 +4984,30 @@ class App:
         box = PhotoBox(card, CARD_THUMB_SIDE)
         data = stored_photo(character, prefer_thumb=True)
         image = self.thumbnail_image(data)
-        box.show(image, '無法顯示' if data and image is None else '')
+        box.show(image, self.thumbnail_caption(data, image))
         box.canvas.configure(cursor='hand2')
         box.canvas.grid(row=1, column=0, rowspan=3, sticky='n', padx=(14, 12), pady=(14, 6))
         box.canvas.bind('<Button-1>', open_page)
         name = str(character.get('name') or '未命名')
-        name_label = tk.Label(card, text='✧  ' + name, font=('Microsoft JhengHei UI', 14, 'bold'), bg=paper,
+        name_label = tk.Label(card, text='✧  ' + name, font=(UI_FONT, 15, 'bold'), bg=paper,
                               fg=ink, anchor='w', justify='left', wraplength=CARD_NAME_MIN_WRAP)
         name_label.grid(row=1, column=1, sticky='ew', padx=(0, 14), pady=(14, 6))
         # 名稱依卡片實際的寬度換行：視窗變寬或變窄時跟著調整，長名稱不會被切掉。
         name_label.bind('<Configure>', lambda event: self.fit_card_label(name_label, event.width))
         job_line = '✦  ' + str(character.get('job') or '—') + '  ·  ' + str(character.get('server') or '查爾斯')
-        tk.Label(card, text=job_line, font=('Microsoft JhengHei UI', 11), bg='#f4e7e7', fg=ink,
-                 anchor='w').grid(row=2, column=1, sticky='ew', padx=(0, 14), ipady=4)
+        job_label = tk.Label(card, text=job_line, font=(UI_FONT, BASE_SIZE), bg='#f4e7e7', fg=ink,
+                             anchor='w', justify='left', wraplength=CARD_NAME_MIN_WRAP)
+        job_label.grid(row=2, column=1, sticky='ew', padx=(0, 14), ipady=4)
         levels = 'Base  ' + str(character.get('base') or '—') + '      Job  ' + str(character.get('joblv') or '—')
-        tk.Label(card, text=levels, font=('Microsoft JhengHei UI', 11), bg=paper, fg=soft,
-                 anchor='w').grid(row=3, column=1, sticky='new', padx=(0, 14), pady=(8, 0))
+        levels_label = tk.Label(card, text=levels, font=(UI_FONT, BASE_SIZE), bg=paper, fg=soft,
+                                anchor='w', justify='left', wraplength=CARD_NAME_MIN_WRAP)
+        levels_label.grid(row=3, column=1, sticky='new', padx=(0, 14), pady=(8, 0))
+        # v2.9 字放大之後，視窗縮到最小寬度時這兩行也可能放不下：一樣依實際寬度換行，不會被切掉。
+        for label in (job_label, levels_label):
+            label.bind('<Configure>', lambda event, item=label: self.fit_card_label(item, event.width))
         card.grid_rowconfigure(3, weight=1)
         tk.Label(card, text='所屬帳號  ·  ' + str(character.get('account') or '未指定'),
-                 font=('Microsoft JhengHei UI', 11), bg=paper, fg=soft, anchor='w').grid(
+                 font=(UI_FONT, BASE_SIZE), bg=paper, fg=soft, anchor='w').grid(
                      row=4, column=0, columnspan=2, sticky='ew', padx=14, pady=(4, 0))
         ttk.Button(card, text='查看／編輯角色  ›', command=open_page).grid(
             row=5, column=0, columnspan=2, sticky='e', padx=14, pady=8)
@@ -3922,7 +5031,8 @@ class App:
     def move_character(self, character, step):
         """把一隻角色在名冊裡往前（step=-1）或往後（step=1）移一格並存檔；有移動回傳 True。
 
-        冒險總覽的卡片與「角色資料」分頁的清單都照名冊的順序顯示，所以兩邊會一起改變。
+        冒險總覽的卡片照名冊的順序顯示（卡片上的 ◀ ▶）。v2.9 起「角色資料」分頁的清單用欄位標題排序，
+        不跟著卡片的順序走（值相同時用角色名稱分先後，所以移動卡片不會改變清單的順序）。
         只調整順序，角色的內容（含照片）與航點都不動；已經在最前面或最後面時不做事。
         """
         characters = self.data['characters']
@@ -3963,7 +5073,7 @@ class App:
                              + str(len(self.data['notes'])) + ' 篇')
         if not characters:
             tk.Label(self.cards_area, text='目前沒有角色，點選「新增角色」建立第一張角色卡片。',
-                     bg=self.CARDS_BACKGROUND, fg='#886d78', font=('Microsoft JhengHei UI', 12)).pack(pady=50)
+                     bg=self.CARDS_BACKGROUND, fg='#886d78', font=(UI_FONT, BODY_SIZE)).pack(pady=50)
         else:
             for position, character in enumerate(characters):
                 row, column = divmod(position, self.CARD_COLUMNS)
@@ -4002,8 +5112,8 @@ class App:
         holder.pack(side='right', anchor='e', pady=(6, 0))
         ttk.Label(holder, text='⌕ 全域搜尋').pack(side='left', padx=(0, 8))
         self.global_query = tk.StringVar()
-        self.search_entry = ttk.Entry(holder, textvariable=self.global_query, width=34,
-                                      font=('Microsoft JhengHei UI', 12))
+        self.search_entry = ttk.Entry(holder, textvariable=self.global_query, width=30,
+                                      font=(UI_FONT, BASE_SIZE + 1))
         self.search_entry.pack(side='left')
         popup = tk.Toplevel(self.root)
         popup.withdraw()
@@ -4214,32 +5324,46 @@ class App:
         messagebox.showinfo('變更成功', '主密碼已更新，原有資料保留。\n建議現在使用「備份資料」製作新備份。', parent=self.root)
 
     def backup(self):
-        """「備份資料」：先存檔，再把加密的資料檔複製到使用者選的位置。"""
+        """「備份資料」：先存檔，再把加密的資料檔與用到的圖片存成一個備份壓縮檔（.zip，v2.9）。
+
+        壓縮檔裡的資料檔是加密的（主密碼相同）；圖片沒有加密（與 data\\images 相同）。
+        找不到或壞掉的圖片不會放進去，完成訊息會說有幾張。回傳是否備份成功。
+        """
         if not self.save():
-            return
+            return False
         path = filedialog.asksaveasfilename(
-            parent=self.root, defaultextension='.roenc',
-            initialfile='RO備份_' + now().strftime('%Y%m%d_%H%M') + '.roenc',
-            filetypes=[('加密備份', '*.roenc')])
+            parent=self.root, defaultextension='.zip',
+            initialfile='RO備份_' + now().strftime('%Y%m%d_%H%M') + '.zip',
+            filetypes=[('備份壓縮檔', '*.zip')])
         if not path:
-            return
+            return False
+        if Path(path).suffix.lower() != '.zip':
+            path = str(path) + '.zip'
         try:
-            shutil.copy2(VAULT, path)
+            added, problems = self.vault.export_backup(path)
         except Exception as e:
             messagebox.showerror('備份失敗', str(e), parent=self.root)
-            return
-        messagebox.showinfo('備份完成', '備份已儲存。請妥善保管主密碼。', parent=self.root)
+            return False
+        messagebox.showinfo(
+            '備份完成',
+            '備份已儲存：\n' + str(path) + '\n\n裡面有加密的資料檔與 ' + str(added) + ' 張圖片，'
+            '要讀回來時在「還原備份」直接選這個 .zip 檔。\n請妥善保管主密碼。'
+            + self._picture_problem_note(problems),
+            parent=self.root)
+        return True
 
     def restore(self):
         """「還原備份」的對話流程（D-04）：選檔 → 驗證密碼與格式 → 確認 → 交給 install_restore。
 
         密碼錯誤、檔案無效、讀不到檔案各有各的訊息；這個階段不會動到任何資料。
         """
-        path = filedialog.askopenfilename(parent=self.root, filetypes=[('加密備份', '*.roenc'), ('所有檔案', '*.*')])
+        path = filedialog.askopenfilename(
+            parent=self.root,
+            filetypes=[('備份檔（.zip 或 .roenc）', '*.zip *.roenc'), ('所有檔案', '*.*')])
         if not path:
             return
         try:
-            parse_vault_bytes(Path(path).read_bytes())
+            parse_vault_bytes(read_backup_file(path)[0])
         except VaultFormatError:
             messagebox.showerror('還原失敗', '這個檔案不是有效的備份檔。\n目前的資料沒有變更。', parent=self.root)
             return
@@ -4322,9 +5446,23 @@ class App:
         messagebox.showinfo(
             '還原完成',
             '資料已還原，之後請使用備份的主密碼登入。' + self._restore_backup_note(saved_as)
-            + self._restore_daily_note(self.vault.backup_error, saved_as),
+            + self._restore_daily_note(self.vault.backup_error, saved_as)
+            + self._restore_picture_note(ticket),
             parent=self.root)
         return True
+
+    def _restore_picture_note(self, ticket):
+        """組出還原後圖片的提醒（v2.9）：壓縮檔裡壞掉的圖片，以及資料用到、這台電腦卻沒有的圖片。都沒問題時回傳空字串。"""
+        lines = []
+        if ticket.pictures_damaged:
+            lines.append('備份壓縮檔裡有 ' + str(ticket.pictures_damaged) + ' 張圖片已經損毀，沒有放回來。')
+        missing = [name for name in picture_names_in(self.data) if not image_file_path(name).exists()]
+        if missing:
+            lines.append('有 ' + str(len(missing)) + ' 張圖片在這台電腦找不到（備份裡沒有帶圖片，或圖片不在 data\\images），'
+                         '畫面上那些位置會顯示「圖片遺失」。要看得到，請改用含圖片的備份壓縮檔（.zip）還原。')
+        if not lines:
+            return ''
+        return '\n\n注意：' + '\n'.join(lines)
 
     @staticmethod
     def _restore_backup_note(saved_as):
