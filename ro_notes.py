@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""RO 冒險筆記 — 離線、加密的 Windows 桌面資料管理工具（v2.7 可攜版）。
+"""RO 冒險筆記 — 離線、加密的 Windows 桌面資料管理工具（v2.8 可攜版）。
 
 這個檔案放 Vault（加密、存檔、備份、還原）與 App（畫面）。
 資料規則在 records.py、表格欄列運算在 table_ops.py、圖片處理在 images.py、
@@ -38,7 +38,7 @@ except ImportError:  # 不是 Windows（只有開發或測試時會遇到），�
     import fcntl
 
 APP = 'RO 冒險筆記'
-VERSION = 'v2.7 可攜版'
+VERSION = 'v2.8 可攜版'
 
 
 def portable_base():
@@ -2232,7 +2232,7 @@ class App:
         style.configure('TNotebook.Tab',padding=(19,15),background='#efe0e1',foreground='#765d65',font=('Microsoft JhengHei UI',11,'bold'))
         style.map('TNotebook.Tab',background=[('selected',paper),('active','#f8edef')],foreground=[('selected','#9d6478')])
         style.configure('Treeview',background='#fffdfb',fieldbackground='#fffdfb',foreground=ink,rowheight=41,borderwidth=0,font=('Microsoft JhengHei UI',11))
-        style.configure('Treeview.Heading',background='#f0e1e1',foreground='#765d65',padding=(11,13),font=('Microsoft JhengHei UI',11,'bold'),relief='flat')
+        style.configure('Treeview.Heading',background='#f0e1e1',foreground='#765d65',padding=(1,13),font=('Microsoft JhengHei UI',11,'bold'),relief='flat')
         style.map('Treeview',background=[('selected','#eed0d8')],foreground=[('selected','#593b48')])
         style.configure('TEntry',padding=7,fieldbackground='#fffdfa')
         style.configure('TCombobox',padding=6,fieldbackground='#fffdfa')
@@ -2266,8 +2266,9 @@ class App:
         frame.pack(fill='both', expand=True, pady=8)
         tree = ttk.Treeview(frame, columns=cols, show='headings', selectmode=selectmode)
         for position, column in enumerate(cols):
-            tree.heading(column, text=column)
-            tree.column(column, width=(widths[position] if widths else 150), minwidth=70)
+            # 標題與內容都靠左，欄位標題才會對齊下面的資料
+            tree.heading(column, text=column, anchor='w')
+            tree.column(column, width=(widths[position] if widths else 150), minwidth=70, anchor='w')
         scroll = ttk.Scrollbar(frame, orient='vertical', command=tree.yview)
         tree.configure(yscrollcommand=scroll.set)
         tree.pack(side='left', fill='both', expand=True)
@@ -2448,7 +2449,7 @@ class App:
         ttk.Label(p, text='所選帳號的角色', font=('Microsoft JhengHei UI', 13, 'bold')).pack(anchor='w', pady=(12, 4))
         self.account_characters = ttk.Treeview(p, columns=('角色', '職業', '等級'), show='headings', height=5)
         for col in ('角色', '職業', '等級'):
-            self.account_characters.heading(col, text=col)
+            self.account_characters.heading(col, text=col, anchor='w')
             self.account_characters.column(col, width=180, anchor='w')
         self.account_characters.pack(fill='x', pady=(0, 8))
         self.refresh_accounts()
@@ -2556,15 +2557,33 @@ class App:
         ttk.Label(p, text='♜  角色名冊   /   職業、等級與帳號對應', font=('Microsoft JhengHei UI', 13, 'bold')).pack(anchor='w')
         bar = ttk.Frame(p)
         bar.pack(fill='x', pady=8)
-        buttons = [('新增角色', self.add_character), ('修改角色', self.edit_character), ('刪除角色', self.delete_character)]
+        buttons = [('新增角色', self.add_character), ('修改角色', self.edit_character), ('刪除角色', self.delete_character),
+                   ('▲ 上移', lambda: self.move_selected_character(-1)),
+                   ('▼ 下移', lambda: self.move_selected_character(1))]
         for label, action in buttons:
             style = 'Accent.TButton' if label.startswith('新增') else 'TButton'
             ttk.Button(bar, text=label, command=action, style=style).pack(side='left', padx=4)
-        ttk.Label(p, text='雙擊角色可開啟角色資料頁（含照片）。按住 Ctrl 或 Shift 可以選取多筆，一次刪除。').pack(anchor='w')
+        ttk.Label(p, text='雙擊角色可開啟角色資料頁（含照片）。按住 Ctrl 或 Shift 可以選取多筆，一次刪除。'
+                          '選取一隻角色後按「上移」「下移」可以調整順序。').pack(anchor='w')
         self.chars_tree = self.tree(p, ['角色名稱', '職業', 'Base 等級', 'Job 等級', '伺服器', '所屬帳號', '備註'],
                                     [180, 120, 90, 90, 100, 140, 250], selectmode='extended')
         self.chars_tree.bind('<Double-1>', self.on_character_double_click)
         self.refresh_characters()
+
+    def move_selected_character(self, step):
+        """把角色清單上選取的那一隻往上（step=-1）或往下（step=1）移一格；有移動回傳 True。
+
+        沒有選取或選取多筆時提示。順序和冒險總覽的卡片共用，所以卡片也會跟著換位置；
+        移動後仍然選取同一隻角色，可以連續按。已經在最上面或最下面時不做事。
+        """
+        index = self.pick_one(self.chars_tree, '角色', '移動')
+        if index is None:
+            return False
+        moved = self.move_character(self.data['characters'][index], step)
+        chosen = self.chars_tree.selection()
+        if chosen:
+            self.chars_tree.see(chosen[0])
+        return moved
 
     def refresh_characters(self):
         """重新整理角色清單（保留原本的選取）。"""
@@ -3278,7 +3297,7 @@ class App:
         return None
 
     def edit_note_record(self, note):
-        """從閱讀視窗按「編輯」：開啟這篇筆記的編輯視窗，儲存或取消之後回到它的閱讀視窗。
+        """從閱讀視窗按「編輯」：開啟這篇筆記的編輯視窗；儲存或取消之後直接回到筆記清單，不再開閱讀視窗。
 
         有儲存回傳 True。筆記在這段期間被刪掉時提示並回傳 False。
         """
@@ -3293,8 +3312,6 @@ class App:
             self.refresh_notes()
             self.refresh_search()
             saved = True
-        if self.note_index(note) is not None:
-            self.show_note(note)
         return saved
 
     def edit_note(self):
@@ -3962,7 +3979,7 @@ class App:
     def open_character_card(self, idx):
         """開啟角色名冊裡第 idx 隻角色的資料頁（規格第 11 節），回傳 CharacterPage；idx 超出範圍時回傳 None。
 
-        v2.4 是切到「角色資料」分頁並直接開啟編輯表單；v2.7 改成先開唯讀的角色資料頁，
+        v2.4 是切到「角色資料」分頁並直接開啟編輯表單；v2.8 改成先開唯讀的角色資料頁，
         要修改再按頁面上的「編輯」。角色清單上的選取會跟著移到這隻角色。
         """
         characters = self.data['characters']
