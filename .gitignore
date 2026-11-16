@@ -1,0 +1,19 @@
+# 執行環境與建置產出（都能重建）
+.venv/
+build/
+dist/
+__pycache__/
+*.pyc
+
+# 使用者的真實資料：永遠不進 git
+data/
+
+# 各版交付用 zip 放在 GitHub Releases，不進 git。
+# v2.4 的原始碼與說明留在 git：測試與跨版本檢查會讀。
+releases/*
+!releases/v2.4-portable/
+releases/v2.4-portable/*.zip
+
+# 暫存與記錄
+*.tmp
+*.log

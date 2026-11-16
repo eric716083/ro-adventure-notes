@@ -1,0 +1,5 @@
+# 文字檔一律用 LF（說明文件的測試要求沒有 CR；打包時照原樣放進 ZIP）。
+* text=auto eol=lf
+*.png binary
+*.zip binary
+*.ico binary

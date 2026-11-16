@@ -47,7 +47,7 @@ from tkinter import ttk, messagebox, simpledialog, filedialog
 
 import table_ops
 
-__all__ = ['TableEditor', 'column_id', 'clamp', 'display_text', 'default_column_width',
+__all__ = ['TableEditor', 'column_id', 'clamp', 'display_text', 'default_column_width', 'saved_widths',
            'short_name', 'read_text_file']
 
 # 復原紀錄最多保留幾步（規格：最近 20 步）。
@@ -64,6 +64,10 @@ NEWLINE_MARK = ' ⏎ '
 PHANTOM_IID = 'new-row'
 # 欄寬（像素）：最小、預設下限與上限。欄位不會自動擠壓，放不下時用水平捲軸（D-12）。
 MIN_COLUMN_WIDTH = 60
+# 記住的欄寬最多到多寬（資料被改過、或寫壞了時不會把格線撐得離譜）。
+MAX_SAVED_WIDTH = 3000
+# 表格 dict 裡記欄寬用的鍵（v3.0）：和 columns 一一對應的整數清單；舊版程式不認得，會原樣保留。
+WIDTHS_KEY = 'column_widths'
 NARROWEST_DEFAULT_WIDTH = 110
 WIDEST_DEFAULT_WIDTH = 360
 # 匯入的檔案大小上限（位元組）。
@@ -113,6 +117,24 @@ def display_text(value):
     if '\n' not in text and '\r' not in text:
         return text
     return text.replace('\r\n', '\n').replace('\r', '\n').replace('\n', NEWLINE_MARK)
+
+
+def saved_widths(table):
+    """回傳這張表格記住的欄寬（和欄數一樣長的整數清單）；沒有記過或某一欄的值不對時，那一欄用預設寬度。
+
+    值會被限制在 MIN_COLUMN_WIDTH～MAX_SAVED_WIDTH 之間。
+    """
+    columns = table.get('columns') or []
+    stored = table.get(WIDTHS_KEY)
+    stored = stored if isinstance(stored, list) else []
+    widths = []
+    for position, name in enumerate(columns):
+        value = stored[position] if position < len(stored) else None
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            widths.append(default_column_width(name))
+        else:
+            widths.append(clamp(int(value), MIN_COLUMN_WIDTH, MAX_SAVED_WIDTH))
+    return widths
 
 
 def default_column_width(name):
@@ -202,6 +224,8 @@ class TableEditor:
         self._hint_wrap = HINT_WRAP
         self.buttons = {}
         table_ops.normalize(table)
+        # v3.0：每張表格記住自己的欄寬（存在表格 dict 的 column_widths），開啟時照記住的寬度排。
+        self.widths = saved_widths(table)
         self.window = tk.Toplevel(app.root)
         # 先隱藏，內容建好、放到主視窗正中央之後才顯示（v2.9）。
         self.window.withdraw()
@@ -296,6 +320,7 @@ class TableEditor:
             ('<Button-3>', self.on_right_click),
             ('<MouseWheel>', self.on_wheel),
             ('<Configure>', self.on_tree_resized),
+            ('<ButtonRelease-1>', self.on_column_resized),
             ('<<TreeviewSelect>>', self.on_select),
             ('<Return>', self.on_key_edit),
             ('<KP_Enter>', self.on_key_edit),
@@ -461,8 +486,39 @@ class TableEditor:
         self.refresh_save_state()
         return ok
 
+    def remember_widths(self, force=False):
+        """把目前的欄寬寫進表格 dict（column_widths）；有改變回傳 True。不存檔。
+
+        使用者調過欄寬（force=True）或這張表格本來就記著欄寬時才寫；
+        從來沒調過、而且都是預設寬度的表格不多出這個鍵（資料和以前一模一樣）。
+        """
+        widths = [int(value) for value in self.widths]
+        if not force and WIDTHS_KEY not in self.table:
+            if widths == [default_column_width(name) for name in self.table['columns']]:
+                return False
+        if self.table.get(WIDTHS_KEY) == widths:
+            return False
+        self.table[WIDTHS_KEY] = widths
+        return True
+
+    def on_column_resized(self, event=None):
+        """在格線上放開滑鼠：如果剛才拖拉改變了欄寬，就記進表格並存檔（v3.0）。回傳是否有存。"""
+        if not self.view_alive() or self.closed:
+            return False
+        self.sync_widths()
+        # 和表格裡記住的（沒記過就是預設寬度）一樣：只是點了一下，不用存。
+        if self.widths == saved_widths(self.table):
+            return False
+        if not self.remember_widths(force=True):
+            return False
+        return self.save()
+
     def persist(self, columns_changed):
-        """一次操作的收尾：存檔一次，再請主視窗更新會受影響的清單（欄位有變時才更新筆記頁的清單）。"""
+        """一次操作的收尾：存檔一次，再請主視窗更新會受影響的清單（欄位有變時才更新筆記頁的清單）。
+
+        欄位有變（加欄、刪欄、搬欄、復原）時，記住的欄寬也跟著那一欄更新（見 remember_widths）。
+        """
+        self.remember_widths()
         ok = self.save()
         if columns_changed:
             call_if_present(self.app, 'refresh_notes')

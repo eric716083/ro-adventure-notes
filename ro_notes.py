@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""RO 冒險筆記 — 離線、加密的 Windows 桌面資料管理工具（v2.9 可攜版）。
+"""RO 冒險筆記 — 離線、加密的 Windows 桌面資料管理工具（v3.0 可攜版）。
 
 這個檔案放 Vault（加密、存檔、備份、還原）、圖片檔（data/images）與 App（畫面）。
 資料規則在 records.py、表格欄列運算在 table_ops.py、圖片處理在 images.py、
@@ -42,7 +42,7 @@ except ImportError:  # 不是 Windows（只有開發或測試時會遇到），�
     import fcntl
 
 APP = 'RO 冒險筆記'
-VERSION = 'v2.9 可攜版'
+VERSION = 'v3.0 可攜版'
 
 # 畫面字型與大小（v2.9 整體放大一級：清單與一般文字 11 → 12pt，筆記內文 12 → 13pt）。
 UI_FONT = 'Microsoft JhengHei UI'
@@ -1462,6 +1462,10 @@ def job_choices(group, gender, job, previous_group='', custom=''):
 LIBRARY_LABELS = {'notes': '筆記', 'tables': '表格'}
 ALL_CATEGORIES = '全部'
 ALL_SCOPE = '全部資料'
+# v3.0：使用者在「管理分類」排好的分類順序，存在資料的這個鍵：{'notes': [...], 'tables': [...]}。
+# 舊版程式不認得這個鍵，會原樣保留；沒有排過的分類照筆畫排在後面，「未分類」固定最後。
+CATEGORY_ORDER_KEY = 'category_order'
+UNCATEGORIZED = '未分類'
 
 
 def library_item_parts(key, item):
@@ -1586,6 +1590,22 @@ def collation_key(text):
         key = windows_sort_key(text)
         _COLLATION_CACHE[text] = key if key is not None else text.casefold().encode('utf-8')
     return _COLLATION_CACHE[text]
+
+
+def ordered_categories(names, order):
+    """把分類名稱照使用者排的順序排好（v3.0），回傳新的清單（最後一個一定是「未分類」）。
+
+    names 是目前存在的分類名稱（可重複、可以含「未分類」）；order 是記住的順序，
+    裡面已經不存在、重複或格式不對的值會略過。order 裡沒有的分類照筆畫排在後面。
+    """
+    existing = {name for name in names if isinstance(name, str) and name}
+    existing.discard(UNCATEGORIZED)
+    result = []
+    for name in order if isinstance(order, list) else []:
+        if isinstance(name, str) and name in existing and name not in result:
+            result.append(name)
+    result += sorted((name for name in existing if name not in result), key=collation_key)
+    return result + [UNCATEGORIZED]
 
 
 def sort_value(value):
@@ -3977,18 +3997,57 @@ class App:
     # ----------------------------------------------------------------- 遊戲筆記（筆記與表格）
 
     def library_categories(self, kind=None):
-        """回傳分類清單（第一個一定是「全部」）。筆記和表格各自管理分類；kind 為 None 時回傳兩者的聯集。"""
+        """回傳分類清單（第一個一定是「全部」，最後一個一定是「未分類」）。
+
+        筆記和表格各自管理分類，順序照「管理分類」排好的（見 ordered_categories）。
+        kind 為 None 時回傳兩者的聯集：先照筆記分類的順序，再接只有表格才有的分類。
+        """
         if kind is None:
-            return ['全部'] + sorted(set(self.library_categories('notes')[1:] + self.library_categories('tables')[1:]))
-        cats = {'未分類'}
-        for item in self.data[kind]:
-            cats.add(item.get('category', '未分類') or '未分類')
+            notes = self.library_categories('notes')[1:-1]
+            tables = [name for name in self.library_categories('tables')[1:-1] if name not in notes]
+            return [ALL_CATEGORIES] + notes + tables + [UNCATEGORIZED]
+        names = [item.get('category', UNCATEGORIZED) or UNCATEGORIZED for item in self.data[kind]]
         key = 'note_categories' if kind == 'notes' else 'table_categories'
-        cats.update(self.data.setdefault(key, []))
+        names += self.data.setdefault(key, [])
         # 保留舊版分類名稱作為筆記分類。
         if kind == 'notes':
-            cats.update(self.data.get('library_categories', []))
-        return ['全部'] + sorted(cats)
+            names += self.data.get('library_categories', [])
+        return [ALL_CATEGORIES] + ordered_categories(names, self.category_order(kind))
+
+    def category_order(self, kind):
+        """回傳記住的分類順序（v3.0，資料的 category_order）；kind 是 'notes' 或 'tables'。沒有排過回傳空清單。"""
+        order = self.data.get(CATEGORY_ORDER_KEY)
+        order = order.get(kind) if isinstance(order, dict) else None
+        return list(order) if isinstance(order, list) else []
+
+    def set_category_order(self, kind, names):
+        """把 kind 的分類順序記成 names（「未分類」不記，它固定在最後）。只改資料，不存檔。"""
+        order = self.data.get(CATEGORY_ORDER_KEY)
+        if not isinstance(order, dict):
+            order = self.data[CATEGORY_ORDER_KEY] = {}
+        kept = []
+        for name in names:
+            if isinstance(name, str) and name and name != UNCATEGORIZED and name not in kept:
+                kept.append(name)
+        order[kind] = kept
+
+    def move_category(self, kind, name, step):
+        """把分類往上（step=-1）或往下（step=1）移一格，存檔並更新左邊的分類清單；回傳是否有移動。
+
+        「未分類」固定在最後：它不能移，別的分類也不能移到它後面。已經在最上面或最下面時不動。
+        """
+        names = self.library_categories(kind)[1:-1]
+        if name not in names:
+            return False
+        position = names.index(name)
+        target = position + step
+        if step not in (-1, 1) or not 0 <= target < len(names):
+            return False
+        names[position], names[target] = names[target], names[position]
+        self.set_category_order(kind, names)
+        self.save()
+        self.refresh_notes()
+        return True
 
     def notes_page(self):
         """建立「遊戲筆記」分頁：工具列、搜尋列、左側的範圍與分類篩選、右側的筆記與表格清單。"""
@@ -4126,23 +4185,29 @@ class App:
             self.open_table()
 
     def manage_categories(self):
-        """開啟「管理分類」視窗：筆記分類與表格分類分開新增、重新命名、刪除。"""
+        """開啟「管理分類」視窗：筆記分類與表格分類分開新增、重新命名、刪除、上移、下移（v3.0）。"""
         w=tk.Toplevel(self.root);w.withdraw();w.title('管理分類');w.transient(self.root)
-        ttk.Label(w,text='筆記分類與表格分類分開管理',padding=12).pack(anchor='w')
+        ttk.Label(w,text='筆記分類與表格分類分開管理。\n選一個分類按「上移」「下移」調整順序；「未分類」固定在最後。',
+                  padding=12,wraplength=440,justify='left').pack(anchor='w')
         kindvar=tk.StringVar(value='筆記')
         kindbox=ttk.Combobox(w,textvariable=kindvar,values=['筆記','表格'],state='readonly')
         kindbox.pack(fill='x',padx=12,pady=6)
-        lb=tk.Listbox(w,font=(UI_FONT,BASE_SIZE));lb.pack(fill='both',expand=True,padx=12,pady=6)
+        middle=ttk.Frame(w);middle.pack(fill='both',expand=True,padx=12,pady=6)
+        lb=tk.Listbox(middle,font=(UI_FONT,BASE_SIZE),exportselection=False);lb.pack(side='left',fill='both',expand=True)
+        side=ttk.Frame(middle);side.pack(side='left',fill='y',padx=(8,0))
         def kind():
             """回傳目前管理的是哪一類：'notes' 或 'tables'。"""
             return 'notes' if kindvar.get()=='筆記' else 'tables'
         def key():
             """回傳目前這一類的分類清單在資料裡的鍵名。"""
             return 'note_categories' if kind()=='notes' else 'table_categories'
-        def reload(*_):
-            """重新列出目前這一類的所有分類。"""
+        def reload(*_,select=None):
+            """重新列出目前這一類的所有分類；有給 select 時選取並捲到那個分類。"""
             lb.delete(0,'end')
-            for c in self.library_categories(kind())[1:]:lb.insert('end',c)
+            names=self.library_categories(kind())[1:]
+            for c in names:lb.insert('end',c)
+            if select in names:
+                lb.selection_set(names.index(select));lb.activate(names.index(select));lb.see(names.index(select))
         kindbox.bind('<<ComboboxSelected>>',reload)
         def chosen():
             """回傳清單上選取的分類名稱；沒有選取回傳 None。"""
@@ -4152,8 +4217,11 @@ class App:
             val=clean_text(simpledialog.askstring('新增分類','分類名稱：',parent=w))
             if val and val.strip():
                 val=val.strip()
+                current=self.library_categories(kind())[1:-1]
                 if val not in self.data.setdefault(key(),[]):self.data[key()].append(val)
-                self.save();reload();self.refresh_notes()
+                # 新的分類排在最後（「未分類」前面）；先把目前看到的順序記下來，原本的分類才不會跟著換位置。
+                if val not in current:self.set_category_order(kind(),current+[val])
+                self.save();reload(select=val);self.refresh_notes()
         def rename():
             """把選取的分類改名，屬於它的筆記或表格跟著改；「未分類」不能改。"""
             old=chosen()
@@ -4161,6 +4229,9 @@ class App:
             val=clean_text(simpledialog.askstring('重新命名','新分類名稱：',initialvalue=old,parent=w))
             if not val or not val.strip():return
             val=val.strip()
+            # 改名後留在原來的位置（v2.9 以前會跑到最後）。
+            current=self.library_categories(kind())[1:-1]
+            self.set_category_order(kind(),[val if c==old else c for c in current])
             for item in self.data[kind()]:
                 if item.get('category','未分類')==old:item['category']=val
             cs=self.data.setdefault(key(),[])
@@ -4170,7 +4241,7 @@ class App:
             if kind()=='notes':
                 legacy=self.data.setdefault('library_categories',[])
                 if old in legacy:legacy.remove(old)
-            self.save();reload();self.refresh_notes()
+            self.save();reload(select=val);self.refresh_notes()
         def delete():
             """刪除選取的分類，屬於它的筆記或表格移到「未分類」；「未分類」不能刪。"""
             old=chosen()
@@ -4180,12 +4251,20 @@ class App:
                 if item.get('category','未分類')==old:item['category']='未分類'
             cs=self.data.setdefault(key(),[])
             if old in cs:cs.remove(old)
+            order=self.category_order(kind())
+            if old in order:self.set_category_order(kind(),[c for c in order if c!=old])
             if kind()=='notes':
                 legacy=self.data.setdefault('library_categories',[])
                 if old in legacy:legacy.remove(old)
             self.save();reload();self.refresh_notes()
-        bar=ttk.Frame(w);bar.pack(side='bottom',pady=10);lb.pack_configure(after=bar)
+        def move(step):
+            """把選取的分類往上（-1）或往下（1）移一格，移完仍選著它。"""
+            name=chosen()
+            if name and self.move_category(kind(),name,step):reload(select=name)
+        bar=ttk.Frame(w);bar.pack(side='bottom',pady=10);middle.pack_configure(after=bar)
         for label,cmd in [('新增',add),('重新命名',rename),('刪除',delete)]:ttk.Button(bar,text=label,command=cmd).pack(side='left',padx=4)
+        for label,step in [('▲ 上移',-1),('▼ 下移',1)]:
+            ttk.Button(side,text=label,command=lambda s=step:move(s)).pack(fill='x',pady=(0,6))
         reload()
         # 管理分類不是強制回應的視窗（v2.8 就是這樣），只是放到主視窗正中央。
         show_window(w,self.root,size=(480,480),modal=False)
