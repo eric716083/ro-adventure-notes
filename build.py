@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
-"""建置可攜版：建立專用 venv、安裝套件（含讀 QR 碼的 zxing-cpp）、跑測試、用 PyInstaller 打包、產生 ZIP。
+"""建置可攜版：建立專用 venv、安裝套件（含讀 QR 碼的 zxing-cpp）、跑測試、核對第三方授權條款檔、用 PyInstaller 打包、產生 ZIP。
 
 用法（PowerShell）：
     python D:\\ro-adventure-notes\\build.py
 
-版本只寫在一個地方：ro_notes.py 的 VERSION（例如「v3.1 可攜版」）。
+版本只寫在一個地方：ro_notes.py 的 VERSION（例如「v3.2 可攜版」）。
 輸出資料夾的名稱、ZIP 的檔名與「這一版更新說明」的檔名都從它算出來，這個檔案沒有寫死任何版本號。
 
 產出（<版本> 是版本代號，例如 v3.0）：
@@ -85,9 +85,12 @@ VERSION = read_version()
 OUT = HERE / 'dist' / portable_name(VERSION)
 ZIP = zip_path(VERSION)
 RELEASE_NOTES = release_notes_name(VERSION)
+# 第三方元件的授權條款（v3.2）：exe 裡包了別人寫的元件，散布時要附上它們的授權條款。
+# 這個檔案由 tools\make_licenses.py 依實際安裝的套件產生；打包前會核對它和現在的環境一致（見 check_licenses）。
+LICENSE_NOTICE = '第三方授權.txt'
 # 給使用者看的說明文件（會放進可攜資料夾與 ZIP）：
-# 使用說明（怎麼用）、這一版的更新說明（重點版）、更新說明（每一項修改的完整清單）。
-DOC_FILES = ('使用說明.txt', RELEASE_NOTES, '更新說明.txt')
+# 使用說明（怎麼用）、這一版的更新說明（重點版）、更新說明（每一項修改的完整清單）、第三方元件的授權條款。
+DOC_FILES = ('使用說明.txt', RELEASE_NOTES, '更新說明.txt', LICENSE_NOTICE)
 
 
 def run(*args):
@@ -109,6 +112,15 @@ def prepare_venv():
 def run_tests():
     """打包前先跑自動化測試，沒過就不打包。"""
     run(PY, '-m', 'unittest', 'discover', '-s', 'tests', '-v')
+
+
+def check_licenses():
+    """打包前核對「第三方授權.txt」和現在安裝的套件一致；不一致（例如套件升級了）就中止建置。
+
+    核對由 tools\\make_licenses.py --check 做（用專用環境的 Python 執行，它要讀那裡實際安裝的版本與授權檔）。
+    中止時照訊息重新產生那個檔案，看過內容之後再建置一次。
+    """
+    run(PY, HERE / 'tools' / 'make_licenses.py', HERE, '--check')
 
 
 def sibling_modules():
@@ -222,5 +234,6 @@ def make_zip(folder=None, target=None):
 if __name__ == '__main__':
     prepare_venv()
     run_tests()
+    check_licenses()
     package()
     make_zip()

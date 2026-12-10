@@ -32,8 +32,8 @@ class SourceRulesTest(unittest.TestCase):
         cls.tree = ast.parse(cls.raw.decode('utf-8'))
 
     def test_version(self):
-        """版本常數是 v3.1 可攜版。"""
-        self.assertEqual(ro_notes.VERSION, 'v3.1 可攜版')
+        """版本常數是 v3.2 可攜版。"""
+        self.assertEqual(ro_notes.VERSION, 'v3.2 可攜版')
         self.assertEqual(ro_notes.APP, 'RO 冒險筆記')
 
     def test_utf8_without_bom_and_lf_line_endings(self):

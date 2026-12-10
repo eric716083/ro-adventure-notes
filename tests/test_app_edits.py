@@ -90,9 +90,9 @@ class MergeEditTest(AppCase):
     """D-05：編輯是合併更新，表單以外的鍵不會被洗掉。"""
 
     def test_window_title_shows_version(self):
-        """視窗標題顯示 v3.1 可攜版。"""
-        self.assertEqual(ro_notes.VERSION, 'v3.1 可攜版')
-        self.assertEqual(self.app.root.title(), 'RO 冒險筆記 v3.1 可攜版')
+        """視窗標題顯示 v3.2 可攜版。"""
+        self.assertEqual(ro_notes.VERSION, 'v3.2 可攜版')
+        self.assertEqual(self.app.root.title(), 'RO 冒險筆記 v3.2 可攜版')
         self.assertTrue(self.app.ready)
 
     def test_account_edit_keeps_unknown_keys(self):

@@ -1063,8 +1063,8 @@ class BuildScriptTest(unittest.TestCase):
         """ZIP 檔名用的是 ro_notes.VERSION 的版本代號，不會再把 v2.8 標成 v2.4。"""
         self.assertEqual(build.read_version(), ro_notes.VERSION)
         tag = ro_notes.VERSION.split()[0]
-        self.assertEqual(tag, 'v3.1')
-        self.assertEqual(build.ZIP.name, 'RO冒險筆記_v3.1_可攜版.zip')
+        self.assertEqual(tag, 'v3.2')
+        self.assertEqual(build.ZIP.name, 'RO冒險筆記_v3.2_可攜版.zip')
         self.assertEqual(build.ZIP, build.zip_path())
         self.assertEqual(build.ZIP.parent, PROJECT / 'dist')
         fallback = [path.name for path in (PROJECT / 'releases' / 'v2.4-portable').glob('*.zip')]
@@ -1072,7 +1072,7 @@ class BuildScriptTest(unittest.TestCase):
 
     def test_version_helpers(self):
         """版本文字換成檔名用的代號；讀不出版本時明確報錯。"""
-        self.assertEqual(build.version_tag('v3.1 可攜版'), 'v3.1')
+        self.assertEqual(build.version_tag('v3.2 可攜版'), 'v3.2')
         self.assertEqual(build.zip_path('v9.9 測試版').name, 'RO冒險筆記_v9.9_可攜版.zip')
         with self.assertRaises(ValueError):
             build.version_tag('  ')
@@ -1161,9 +1161,15 @@ class BuildScriptTest(unittest.TestCase):
 
 
 class DocumentsTest(unittest.TestCase):
-    """README.md、使用說明.txt、更新說明.txt 是 v3.1 的內容（規格第 13 節完成條件 3）。"""
+    """開發說明.md、使用說明.txt、更新說明.txt 是 v3.2 的內容（規格第 13 節完成條件 3）。
 
-    NAMES = ('README.md', '使用說明.txt', '更新說明.txt')
+    v3.2 起 README.md 是給一般使用者看的介紹；原本 README 裡給開發的人看的內容（檔案清單、測試數量、
+    已完成／已測試／已知限制）搬到 開發說明.md，這裡的檢查跟著改看那一份，檢查的項目沒有減少。
+    """
+
+    NAMES = ('開發說明.md', '使用說明.txt', '更新說明.txt')
+    # 全部的說明文件（編碼與換行都要檢查）。
+    ALL_NAMES = NAMES + ('README.md', build.RELEASE_NOTES, build.LICENSE_NOTICE, 'LICENSE')
     OLD = PROJECT / 'releases' / 'v2.4-portable'
 
     def read(self, name):
@@ -1171,28 +1177,41 @@ class DocumentsTest(unittest.TestCase):
         return (PROJECT / name).read_bytes()
 
     def test_three_documents_exist_with_the_three_sections(self):
-        """三份文件都在，都是 UTF-8（LF 換行），標明 v3.1，並分列「已完成」「已測試」「已知限制」。"""
+        """三份文件都在，都是 UTF-8（LF 換行），標明 v3.2，並分列「已完成」「已測試」「已知限制」；其他說明文件的編碼也一樣。"""
         for name in self.NAMES:
             with self.subTest(name=name):
                 raw = self.read(name)
                 self.assertNotIn(b'\r', raw)
                 self.assertFalse(raw.startswith(b'\xef\xbb\xbf'))
                 text = raw.decode('utf-8')
-                self.assertIn('v3.1', text)
+                self.assertIn('v3.2', text)
                 for heading in ('已完成', '已測試', '已知限制'):
                     self.assertIn(heading, text)
+        for name in self.ALL_NAMES:
+            with self.subTest(name=name):
+                raw = self.read(name)
+                self.assertNotIn(b'\r', raw)
+                self.assertFalse(raw.startswith(b'\xef\xbb\xbf'))
+                raw.decode('utf-8')
+        self.assertIn('v3.2', self.read('README.md').decode('utf-8'))
 
     def test_documents_are_no_longer_the_v24_copies(self):
-        """README 與使用說明不再是 v2.4 的原樣；releases 裡的 v2.4 文件還在（退路沒有被動到）。"""
+        """README 與使用說明不再是 v2.4 的原樣；releases 裡的 v2.4 文件還在（退路沒有被動到）。
+
+        v2.4 資料夾裡的 README.md 與 build.py 是當時的開發筆記與建置腳本，沒有放進公開的原始碼庫：它們在的時候才比對。
+        """
         for name in ('README.md', '使用說明.txt', 'build.py'):
             with self.subTest(name=name):
+                if name != '使用說明.txt' and not (self.OLD / name).is_file():
+                    continue
                 self.assertTrue((self.OLD / name).is_file())
                 self.assertNotEqual(self.read(name), (self.OLD / name).read_bytes())
+        self.assertTrue((self.OLD / 'ro_notes_v2.4_portable.py').is_file())
 
     def test_user_guide_describes_v25_behaviour(self):
         """使用說明講的是 v2.8 的行為：備份時機、操作前備份、鎖定檔、錯誤記錄、三個新功能與退回 v2.4 的做法。"""
         text = self.read('使用說明.txt').decode('utf-8')
-        self.assertTrue(text.startswith('RO 冒險筆記 v3.1 可攜版'))
+        self.assertTrue(text.startswith('RO 冒險筆記 v3.2 可攜版'))
         for phrase in ('auto_backups', 'pre_', '.lock', 'error.log', '表格', '批量', '照片',
                        '一次只能開一個', '升級前', '還原備份'):
             self.assertIn(phrase, text)
@@ -1202,18 +1221,26 @@ class DocumentsTest(unittest.TestCase):
             self.assertIn(name, text)
 
     def test_readme_matches_the_project(self):
-        """README 列出每一個原始檔與測試檔，測試數量是真的，也不再說功能沒有更動或 T-007 沒有修。"""
-        text = self.read('README.md').decode('utf-8')
-        for name in build.SOURCE_FILES + ('build.py', '更新說明.txt', '使用說明.txt'):
+        """開發說明列出每一個原始檔與測試檔，測試數量是真的；它和 README 都不再說功能沒有更動或 T-007 沒有修。
+
+        （v3.1 以前這些寫在 README.md；v3.2 起搬到 開發說明.md，README 最後有連到它的連結。）
+        """
+        text = self.read('開發說明.md').decode('utf-8')
+        readme = self.read('README.md').decode('utf-8')
+        for name in build.SOURCE_FILES + ('build.py', '更新說明.txt', '使用說明.txt') + build.DOC_FILES:
             self.assertIn(name, text)
         for path in sorted((PROJECT / 'tests').glob('test_*.py')):
             self.assertIn(path.name, text)
+        for path in sorted((PROJECT / 'tools').glob('*.py')):
+            self.assertIn(path.name, text)
         self.assertIn(build.ZIP.name, text)
-        self.assertNotIn('都沒有更動', text)
-        self.assertNotIn('沒有修', text)
+        for document in (text, readme):
+            self.assertNotIn('都沒有更動', document)
+            self.assertNotIn('沒有修', document)
+        self.assertIn('](開發說明.md)', readme)
         total = unittest.defaultTestLoader.discover(str(PROJECT / 'tests')).countTestCases()
         self.assertTrue('共 ' + str(total) + ' 項' in text,
-                        'README.md 寫的自動化測試數量和實際的不一樣，請更新成「共 ' + str(total) + ' 項」')
+                        '開發說明.md 寫的自動化測試數量和實際的不一樣，請更新成「共 ' + str(total) + ' 項」')
 
     def test_changelog_covers_the_three_features_and_the_fallback(self):
         """更新說明提到三個新功能、資料安全的修正，以及退回 v2.4 的正確做法。"""

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""RO 冒險筆記 — 離線、加密的 Windows 桌面資料管理工具（v3.1 可攜版）。
+"""RO 冒險筆記 — 離線、加密的 Windows 桌面資料管理工具（v3.2 可攜版）。
 
 這個檔案放 Vault（加密、存檔、備份、還原）、圖片檔（data/images）與 App（畫面）。
 資料規則在 records.py、表格欄列運算在 table_ops.py、圖片處理在 images.py、
@@ -44,7 +44,7 @@ except ImportError:  # 不是 Windows（只有開發或測試時會遇到），�
     import fcntl
 
 APP = 'RO 冒險筆記'
-VERSION = 'v3.1 可攜版'
+VERSION = 'v3.2 可攜版'
 
 # 畫面字型與大小（v2.9 整體放大一級：清單與一般文字 11 → 12pt，筆記內文 12 → 13pt）。
 UI_FONT = 'Microsoft JhengHei UI'

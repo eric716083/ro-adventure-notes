@@ -731,7 +731,7 @@ class V24CompatibilityTest(DataCase):
         self.assertEqual(sorted(path.name for path in V24_SOURCE.parent.iterdir()), self.release_listing)
         self.assertNotIn('__pycache__', self.release_listing)
         self.assertEqual(self.v24.VERSION, 'v2.4 可攜版')
-        self.assertEqual(ro_notes.VERSION, 'v3.1 可攜版')
+        self.assertEqual(ro_notes.VERSION, 'v3.2 可攜版')
 
 
 if __name__ == '__main__':

@@ -1,7 +1,10 @@
 # -*- coding: utf-8 -*-
 """畫面檢查：用暫存資料夾與假資料把真正的視窗開出來，逐一截圖存檔（只截本程式自己的視窗）。
 
-用法：python visual_check.py <專案資料夾> <截圖輸出資料夾>
+用法：python visual_check.py <專案資料夾> <截圖輸出資料夾> [README 圖片資料夾]
+
+第三個參數（可以不給）是 README 用的圖片要放的資料夾（專案裡是 docs\\readme）：給了就另外產生
+「標註版」的截圖（在同一個畫面上畫紅框與步驟編號）和幾張原圖的英文檔名複本。截圖輸出資料夾裡的原圖不受影響。
 """
 import sys, io, os, tempfile, shutil, secrets, threading, traceback, time, base64, ctypes
 from pathlib import Path
@@ -10,16 +13,20 @@ sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')
 PROJECT = Path(sys.argv[1])
 OUT = Path(sys.argv[2])
 OUT.mkdir(parents=True, exist_ok=True)
+# README 用的圖片資料夾（沒有給第三個參數時是 None，不產生）。
+README = Path(sys.argv[3]) if len(sys.argv) > 3 else None
+if README is not None:
+    README.mkdir(parents=True, exist_ok=True)
 sys.path.insert(0, str(PROJECT))
 
 import tkinter as tk
 from tkinter import messagebox, filedialog, simpledialog, ttk
 import ro_notes
 import images
-from PIL import Image, ImageDraw, ImageGrab
+from PIL import Image, ImageDraw, ImageFont, ImageGrab
 
-# 保險：150 秒後不管怎樣都結束，避免卡在某個視窗
-threading.Timer(150, lambda: os._exit(3)).start()
+# 保險：300 秒後不管怎樣都結束，避免卡在某個視窗
+threading.Timer(300, lambda: os._exit(3)).start()
 
 tmp = Path(tempfile.mkdtemp(prefix='vis_'))
 ro_notes.ROOT = tmp / 'data'
@@ -227,6 +234,140 @@ def descendants(widget):
     return found
 
 
+# ---------------------------------------------------------------------------
+# README 用的標註版截圖：在截圖上畫紅框與編號（位置直接問元件，不寫死座標）
+# ---------------------------------------------------------------------------
+MARK_COLOR = (214, 40, 70)
+# 不加標註、只是換成英文檔名放進 README 資料夾的原圖：{原圖檔名（不含副檔名）: README 用的檔名}。
+README_COPIES = {
+    '02_全域搜尋_彈出清單': 'search',
+    '03_角色資料': 'characters-tab',
+    '10_角色資料頁_有照片': 'character-page',
+    '15_批量新增航點': 'bulk-routes',
+    '17_閱讀筆記_含圖片': 'note-read',
+    '30_表格編輯器_記住的欄寬': 'table-width',
+}
+
+
+def mark_font(size):
+    """標註編號用的字型（粗體的 Arial；沒有時用 Pillow 內建的）。"""
+    for name in ('arialbd.ttf', 'arial.ttf'):
+        try:
+            return ImageFont.truetype(name, size)
+        except OSError:
+            continue
+    return ImageFont.load_default()
+
+
+def with_text(win, text, kind=None):
+    """回傳 win 底下「文字是 text」的第一個元件（kind 可以限定類別）；找不到回傳 None。"""
+    for widget in descendants(win):
+        if kind is not None and not isinstance(widget, kind):
+            continue
+        try:
+            if str(widget.cget('text')).strip() == text:
+                return widget
+        except tk.TclError:
+            continue
+    return None
+
+
+def all_with_text(win, texts):
+    """回傳 win 底下文字在 texts 裡的每一個元件（找不到的略過）。"""
+    return [widget for widget in (with_text(win, text) for text in texts) if widget is not None]
+
+
+def box_of(win, target, pad=5):
+    """回傳 target 在 win 的截圖裡的位置（左、上、右、下）。
+
+    target 可以是一個元件、一組元件（取包住全部的外框），或已經算好的 (左, 上, 右, 下)。
+    """
+    if isinstance(target, tuple) and len(target) == 4 and all(isinstance(value, (int, float)) for value in target):
+        return tuple(int(value) for value in target)
+    widgets = list(target) if isinstance(target, (list, tuple)) else [target]
+    left = min(widget.winfo_rootx() for widget in widgets) - win.winfo_rootx() - pad
+    top = min(widget.winfo_rooty() for widget in widgets) - win.winfo_rooty() - pad
+    right = max(widget.winfo_rootx() + widget.winfo_width() for widget in widgets) - win.winfo_rootx() + pad
+    bottom = max(widget.winfo_rooty() + widget.winfo_height() for widget in widgets) - win.winfo_rooty() + pad
+    return (left, top, right, bottom)
+
+
+def cell_box(win, tree, item, column, pad=3):
+    """回傳清單（Treeview）裡某一格在 win 的截圖裡的位置；那一格不在畫面上時回傳 None。"""
+    found = tree.bbox(item, column)
+    if not found:
+        return None
+    x, y, width, height = found
+    left = tree.winfo_rootx() - win.winfo_rootx() + x
+    top = tree.winfo_rooty() - win.winfo_rooty() + y
+    return (left - pad, top - pad, left + width + pad, top + height + pad)
+
+
+def tabs_box(win, notebook):
+    """回傳分頁標籤那一排在 win 的截圖裡的位置（一格一格問分頁元件「這一點是不是標籤」）。"""
+    right = bottom = 0
+    for x in range(2, notebook.winfo_width(), 6):
+        for y in range(2, 70, 4):
+            if str(notebook.tk.call(str(notebook), 'identify', 'tab', x, y)) != '':
+                right = max(right, x)
+                bottom = max(bottom, y)
+    left = notebook.winfo_rootx() - win.winfo_rootx()
+    top = notebook.winfo_rooty() - win.winfo_rooty()
+    return (left, top, left + right + 8, top + bottom + 6)
+
+
+def marked(win, name, marks):
+    """截下視窗、畫上紅框與編號，存到 README 資料夾（沒有指定那個資料夾時什麼都不做）。
+
+    marks 是 [(目標, 編號)] 或 [(目標, 編號, 角)]：目標的寫法見 box_of；目標是 None 或空清單（找不到元件）時記成問題。
+    「角」是編號圓點放在紅框的哪一個角：'tl' 左上（預設）、'tr' 右上、'bl' 左下、'br' 右下；
+    預設的位置會蓋到字或和別的編號重疊時才需要指定。
+    """
+    if README is None:
+        return
+    try:
+        win.update_idletasks()
+        win.update()
+        img = ImageGrab.grab(window=int(win.wm_frame(), 16)).convert('RGB')
+        scale = img.width / max(1, win.winfo_width())
+        draw = ImageDraw.Draw(img)
+        radius = int(15 * scale)
+        font = mark_font(int(19 * scale))
+        for mark in marks:
+            target, label = mark[0], mark[1]
+            corner = mark[2] if len(mark) > 2 else 'tl'
+            if target is None or (isinstance(target, list) and not target):
+                problems.append('README 圖 ' + name + '：找不到要標的元件（編號 ' + str(label) + '）')
+                continue
+            left, top, right, bottom = [int(value * scale) for value in box_of(win, target)]
+            left, top = max(2, left), max(2, top)
+            right, bottom = min(img.width - 3, right), min(img.height - 3, bottom)
+            draw.rounded_rectangle([left, top, right, bottom], radius=8, outline=MARK_COLOR, width=3)
+            cx = min(max(radius + 2, right if corner in ('tr', 'br') else left), img.width - radius - 3)
+            cy = min(max(radius + 2, bottom if corner in ('bl', 'br') else top), img.height - radius - 3)
+            draw.ellipse([cx - radius, cy - radius, cx + radius, cy + radius], fill=MARK_COLOR,
+                         outline=(255, 255, 255), width=2)
+            draw.text((cx, cy), str(label), fill=(255, 255, 255), font=font, anchor='mm')
+        img.save(README / (name + '.png'))
+        print('README', name, img.size, 'marks', len(marks))
+    except Exception as exc:
+        problems.append('README 圖 ' + name + ': ' + repr(exc))
+        print('README FAILED', name, repr(exc))
+
+
+def copy_readme_originals():
+    """把 README_COPIES 列的原圖複製到 README 資料夾（換成英文檔名）；原圖不在時記成問題。"""
+    if README is None:
+        return
+    for original, target in README_COPIES.items():
+        source = OUT / (original + '.png')
+        if not source.is_file():
+            problems.append('README 圖 ' + target + '：找不到原圖 ' + original)
+            continue
+        shutil.copyfile(source, README / (target + '.png'))
+        print('README', target, '(copy of', original + ')')
+
+
 def modal_step(name, action, extra=None):
     """執行一個會等視窗關閉的操作：先排定「截圖後關掉新開的視窗」，再呼叫它。"""
     before = set(all_toplevels())
@@ -262,11 +403,20 @@ def modal_step(name, action, extra=None):
 try:
     pump(800)
     grab(root, '01_總覽')
+    header = all_with_text(root, ('視窗置頂', '還原備份', '備份資料', '變更主密碼'))
+    marked(root, 'overview', [(tabs_box(root, app.nb), 1), (app.search_entry, 2), (header, 3)])
+    marked(root, 'backup', [(with_text(root, '備份資料'), 1), (with_text(root, '還原備份'), 2)])
     tabs = ['03_角色資料', '04_貓貓航空', '05_遊戲筆記', '06_帳號管理']
     for position, name in enumerate(tabs, start=1):
         app.nb.select(position)
         pump(400)
         grab(root, name)
+        page = app.nb.nametowidget(app.nb.select())
+        if name == '04_貓貓航空':
+            marked(root, 'airline', [(all_with_text(page, ('複製帳號', '複製密碼', '複製 OTP')), 1),
+                                     (with_text(page, '批量新增航點'), 2), (app.air_tree, 3, 'tr')])
+        elif name == '05_遊戲筆記':
+            marked(root, 'notes-tab', [(app.category_list, 1, 'bl'), (with_text(page, '管理分類'), 2), (app.library_tree, 3)])
     app.nb.select(0)
     pump(300)
     # 全域搜尋：搜尋框在總覽標題列右邊，結果彈出在下方
@@ -285,6 +435,17 @@ try:
     editor = app.open_table_editor(big)
     pump(700)
     grab(editor.window, '07_表格編輯器')
+    table_win = editor.window
+    heading_edge = (editor.tree.winfo_rootx() - table_win.winfo_rootx() + int(editor.tree.column('c0', 'width')) - 14,
+                    editor.tree.winfo_rooty() - table_win.winfo_rooty() + 2,
+                    editor.tree.winfo_rootx() - table_win.winfo_rootx() + int(editor.tree.column('c0', 'width')) + 14,
+                    editor.tree.winfo_rooty() - table_win.winfo_rooty() + 42)
+    marked(table_win, 'table-editor', [
+        (all_with_text(table_win, ('新增列', '新增多列…', '插入列', '刪除選取列')), 1),
+        (all_with_text(table_win, ('新增欄', '重新命名欄', '刪除欄', '欄左移', '欄右移')), 2),
+        (with_text(table_win, '復原'), 3),
+        (all_with_text(table_win, ('貼上為新列', '匯入 CSV', '匯出 CSV')), 4),
+        (heading_edge, 5)])
     editor.tree.xview_moveto(1.0)
     pump(300)
     grab(editor.window, '08_表格編輯器_捲到最右')
@@ -321,7 +482,9 @@ try:
     modal_step('10_角色資料頁_有照片', lambda: app.open_character_page(photo_char))
     modal_step('11_角色資料頁_長文字', lambda: app.open_character_page(long_char))
     modal_step('12_角色資料頁_沒照片', lambda: app.open_character_page(no_photo))
-    modal_step('13_角色表單_有照片', lambda: app.char_form(photo_char, 0))
+    modal_step('13_角色表單_有照片', lambda: app.char_form(photo_char, 0),
+               extra=lambda win: marked(win, 'character-form', [
+                   (all_with_text(win, ('選擇圖片', '貼上截圖', '移除照片')), 1), (with_text(win, '儲存'), 2)]))
     modal_step('14_角色表單_新增', lambda: app.char_form())
     app.nb.select(2)
     pump(300)
@@ -356,6 +519,10 @@ try:
         text.event_generate('<<Selection>>')
         pump(300)
         grab(win, '18b_編輯筆記_大標題已套用')
+        marked(win, 'note-edit', [
+            (all_with_text(win, ('粗體 Ctrl+B', '大標題 Ctrl+1', '小標題 Ctrl+2', '玫瑰色 Ctrl+R')), 1),
+            (all_with_text(win, ('插入圖片', '貼上截圖')), 2),
+            (with_text(win, '確認儲存'), 3)])
 
     modal_step('18_編輯筆記', lambda: app.make_rich_window(app.data['notes'][0], False), extra=select_heading)
     modal_step('22_新增帳號表單', app.add_account)
@@ -380,6 +547,8 @@ try:
             pump(300)
             print('category order', app.data.get('category_order'))
             grab(win, '31_管理分類_上移後')
+            marked(win, 'categories', [([w for w in descendants(win) if isinstance(w, ttk.Combobox)], 1, 'tr'),
+                                       (listbox[0], 2, 'bl'), (all_with_text(win, ('▲ 上移', '▼ 下移')), 3, 'tr')])
         win.destroy()
     pump(200)
     grab(root, '32_遊戲筆記_分類照順序')
@@ -392,6 +561,11 @@ try:
     app.show_account_characters()
     pump(700)
     grab(root, '33_帳號管理_選取有OTP的帳號')
+    account_page = app.nb.nametowidget(app.nb.select())
+    marked(root, 'accounts-otp', [(with_text(account_page, '設定 OTP'), 1),
+                                  (cell_box(root, app.accounts_tree, '0', 'OTP'), 2),
+                                  (app.account_otp_badge.frame, 3),
+                                  (with_text(account_page, '複製 OTP'), 4)])
     print('otp badge', repr(app.account_otp_badge.code.get()), repr(app.account_otp_badge.left.get()),
           'air badge', repr(app.air_otp_badge.code.get()))
     shown = app.account_otp_badge.code.get()
@@ -406,6 +580,7 @@ try:
     def otp_steps(win):
         """在「設定 OTP」視窗依序操作並截圖。"""
         form = app.otp_dialog
+        marked(win, 'otp-setup-1', [(all_with_text(win, ('選擇 QR 圖片', '貼上 QR 截圖')), 1, 'tr'), (form.entry, 2)])
         form.text.set(OTP_DEMO_SECRET)
         pump(300)
         grab(win, '35_設定OTP_貼上金鑰後')
@@ -414,8 +589,14 @@ try:
         pump(300)
         grab(win, '36_設定OTP_QR碼裡有兩個帳戶')
         print('otp choices', list(form.choices.get(0, 'end')))
+        marked(win, 'otp-setup-2', [(form.choices, 1, 'tr')])
         form.choices.selection_set(0)
         form.refresh_preview()
+        pump(300)
+        grab(win, '40_設定OTP_選了帳戶之後的預覽')
+        preview = [w for w in descendants(win) if isinstance(w, ttk.Label)
+                   and str(w.cget('textvariable')) == str(form.preview)]
+        marked(win, 'otp-setup-3', [(form.choices, 1, 'tr'), (preview, 2, 'tr'), (with_text(win, '儲存'), 3)])
         form.use_image(picture(320, 320, (200, 200, 200)))
         pump(300)
         grab(win, '37_設定OTP_圖片裡沒有QR碼')
@@ -429,6 +610,7 @@ try:
     app.toggle_topmost()
     pump(500)
     grab(root, '38_視窗置頂_開啟')
+    marked(root, 'topmost', [(with_text(root, '✓ 視窗置頂'), 1)])
     editor = app.open_table_editor(app.data['tables'][1])
     pump(700)
     print('topmost on: main', ro_notes.is_topmost(root), 'table window', ro_notes.is_topmost(editor.window),
@@ -480,6 +662,11 @@ finally:
     except Exception:
         pass
     shutil.rmtree(tmp, ignore_errors=True)
+
+try:
+    copy_readme_originals()
+except Exception as exc:
+    problems.append('README 原圖複本: ' + repr(exc))
 
 print('PROBLEMS', len(problems))
 for item in problems:

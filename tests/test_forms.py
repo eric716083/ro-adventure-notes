@@ -729,7 +729,7 @@ class MainTest(TkCase):
         reporter = self.window.report_callback_exception
         self.assertIsInstance(reporter, ro_notes.ErrorReporter)
         self.assertEqual(sorted(reporter.sensitive()), ['air_login', 'air_secret', 'main_login', 'main_secret'])
-        self.assertEqual(self.window.title(), 'RO 冒險筆記 v3.1 可攜版')
+        self.assertEqual(self.window.title(), 'RO 冒險筆記 v3.2 可攜版')
         self.assertTrue(ro_notes.lock_path().exists())
         self.assert_lock_is_free()
         # 假資料的角色照片是 v2.8 的寫法：解鎖後自動升級，多一則「升級完成」（v2.9）。
