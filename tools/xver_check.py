@@ -1,21 +1,23 @@
 # -*- coding: utf-8 -*-
-"""獨立的跨版本檢查（v3.0；資料格式的大改是 v3.0 的圖片搬家，v3.0 只多了兩個鍵）：全部在暫存資料夾進行，不碰任何人的 data。
+"""獨立的跨版本檢查（v3.1；資料格式的大改是 v2.9 的圖片搬家，v3.0 多了兩個鍵，v3.1 帳號多一個 otp_secret）：全部在暫存資料夾進行，不碰任何人的 data。
 
 用法：python xver_check.py <專案資料夾>
 
-檢查的事（v3.0 改了資料格式：圖片搬出資料檔，所以「舊版讀得回去」只剩一部分成立）：
+檢查的事（v2.9 改了資料格式：圖片搬出資料檔，所以「舊版讀得回去」只剩一部分成立）：
 
-1. v2.4 的程式碼建立資料檔（筆記裡有一張原始大小的 PNG）→ v3.0 開啟並自動轉換：
+1. v2.4 的程式碼建立資料檔（筆記裡有一張原始大小的 PNG）→ v3.1 開啟並自動轉換：
    升級前的完整備份存在、和原檔一模一樣、v2.4 打得開而且圖片看得到；轉換後的圖片檔和原圖一個位元組都不差。
-2. v2.4 開啟 v3.0 轉換後的資料檔：打得開、文字都在，但圖片看不到（v2.4 會顯示「[圖片無法讀取]」）。
+2. v2.4 開啟 v3.1 轉換後的資料檔：打得開、文字都在，但圖片看不到（v2.4 會顯示「[圖片無法讀取]」）。
 3. v2.8 的程式碼（從 releases\\v2.8-portable 的 ZIP 取出，另開一個 Python 程序執行）建立有角色照片與筆記圖片的資料檔
-   → v3.0 開啟並轉換 → 照片與圖片都在；升級前備份用 v2.8 打得開、照片解得開。
-4. v2.8 開啟 v3.0 的資料檔：打得開；用 v2.8 修改角色後存檔，v3.0 再開時照片的鍵還在（合併更新保留不認得的鍵）。
+   → v3.1 開啟並轉換 → 照片與圖片都在；升級前備份用 v2.8 打得開、照片解得開。
+4. v2.8 開啟 v3.1 的資料檔：打得開；用 v2.8 修改角色後存檔，v3.1 再開時照片的鍵還在（合併更新保留不認得的鍵）。
 5. v2.8 開啟含「小標題」的筆記：顯示成一般文字，存檔後小標題樣式消失（文字保留）。
-6. v3.0 的「備份資料」（.zip）在全新的資料夾（模擬別台電腦）還原：圖片跟著回來。
+6. v3.1 的「備份資料」（.zip）在全新的資料夾（模擬別台電腦）還原：圖片跟著回來。
 7. 每日備份是「修改之前」的內容；錯誤記錄不含密碼。
 8. v3.0 新增的「分類順序」（category_order）與「欄寬」（column_widths）：v2.9 與 v2.4 開啟、修改、存檔之後
    這兩個鍵還在（舊版不認得，原樣保留），v3.0 再開時照樣使用。
+9. v3.1 新增的 OTP 金鑰（帳號上的 otp_secret）：v3.0、v2.9、v2.8 開啟、修改帳號、存檔之後金鑰還在，v3.1 再開算得出驗證碼。
+   v2.4 改別的資料後存檔，金鑰還在；但是用 v2.4「修改帳號」會把整筆帳號換掉，那個帳號的金鑰會不見（已知限制）。
 """
 import sys, io, copy, json, tempfile, importlib.util, secrets, shutil, base64, hashlib, os, subprocess, zipfile
 from pathlib import Path
@@ -72,7 +74,7 @@ def png_bytes(img):
 
 
 # ---------------------------------------------------------------------------
-# 1～2. v2.4 → v3.0
+# 1～2. v2.4 → v3.1
 # ---------------------------------------------------------------------------
 d24 = tmp / 'from24' / 'data'
 point(v24, d24)
@@ -95,9 +97,9 @@ shutil.rmtree(v24.AUTO_BACKUPS, ignore_errors=True)   # v2.4 存檔後才做快�
 check('密文不含明文密碼', GAME_PW.encode() not in raw24 and LOGIN.encode() not in raw24)
 
 b = cur.Vault()
-check('v3.0 用同一組主密碼開啟', b.open(PW) is True)
-check('v3.0 開啟時還沒寫入（轉換由畫面啟動）', cur.VAULT.read_bytes() == raw24)
-check('v3.0 看得出有 1 張舊格式圖片', cur.legacy_picture_count(b.data) == 1)
+check('v3.1 用同一組主密碼開啟', b.open(PW) is True)
+check('v3.1 開啟時還沒寫入（轉換由畫面啟動）', cur.VAULT.read_bytes() == raw24)
+check('v3.1 看得出有 1 張舊格式圖片', cur.legacy_picture_count(b.data) == 1)
 report = b.upgrade_pictures()
 backup24 = report['backup']
 check('轉換 1 張圖片', report['pictures'] == 1)
@@ -116,7 +118,7 @@ raw29 = cur.VAULT.read_bytes()
 check('轉換後資料檔變小', len(raw29) < len(raw24), f'{len(raw24):,} → {len(raw29):,} 位元組')
 daily = sorted(cur.AUTO_BACKUPS.glob('RO_????????.roenc'))
 check('每日備份是轉換之前的內容', len(daily) == 1 and daily[0].read_bytes() == raw24)
-check('v3.0 再開一次不需要轉換', cur.Vault().open(PW) and cur.legacy_picture_count(cur.Vault().data or {}) == 0)
+check('v3.1 再開一次不需要轉換', cur.Vault().open(PW) and cur.legacy_picture_count(cur.Vault().data or {}) == 0)
 
 # v2.4 開升級前備份（退路）
 back = tmp / 'back24' / 'data'
@@ -129,22 +131,22 @@ blob = c.data['notes'][0]['blocks'][1].get('data', '')
 check('v2.4 從升級前備份看得到圖片（照 v2.4 的載入步驟解得開）',
       Image.open(io.BytesIO(base64.b64decode(blob))).size == (2400, 1600))
 
-# v2.4 開 v3.0 轉換後的資料檔
+# v2.4 開 v3.1 轉換後的資料檔
 point(v24, d24)
 e = v24.Vault()
-check('v2.4 打得開 v3.0 轉換後的資料檔', e.open(PW) is True)
+check('v2.4 打得開 v3.1 轉換後的資料檔', e.open(PW) is True)
 image_block = e.data['notes'][0]['blocks'][1]
 try:
     base64.b64decode(image_block['data'])
     v24_sees_picture = True
 except KeyError:
     v24_sees_picture = False
-check('v2.4 看不到 v3.0 的圖片（載入時會變成「[圖片無法讀取]」）', not v24_sees_picture)
-check('v2.4 看得到 v3.0 的文字', e.data['notes'][0]['blocks'][0]['text'] == '第一步'
+check('v2.4 看不到 v3.1 的圖片（載入時會變成「[圖片無法讀取]」）', not v24_sees_picture)
+check('v2.4 看得到 v3.1 的文字', e.data['notes'][0]['blocks'][0]['text'] == '第一步'
       and e.data['characters'][0]['name'] == '角色甲')
 
 # ---------------------------------------------------------------------------
-# 3～5. v2.8 ↔ v3.0（v2.8 在另一個 Python 程序裡執行）
+# 3～5. v2.8 ↔ v3.1（v2.8 在另一個 Python 程序裡執行）
 # ---------------------------------------------------------------------------
 v28_dir = tmp / 'v28_program'
 v28_dir.mkdir()
@@ -180,6 +182,13 @@ elif mode == 'inspect':
     out['photo_size'] = list(images.decode(photo).size) if photo else None
     v28.records.merge_record(character, {'memo': 'v2.8 改的'})
     vault.save()
+elif mode == 'account':
+    account = vault.data['accounts'][0]
+    v28.records.merge_record(account, {'name': account['name'], 'login': account['login'],
+                                       'password': 'changed-by-old-version', 'memo': 'old-account-edit'})
+    vault.save()
+    out['title'] = v28.VERSION
+    out['keys'] = sorted(account)
 elif mode == 'touch':
     table = vault.data['tables'][0]
     table['rows'][0][0] = 'old-edit'
@@ -220,7 +229,7 @@ f = cur.Vault()
 f.open(PW)
 raw28 = cur.VAULT.read_bytes()
 legacy = copy.deepcopy(f.data)
-check('v3.0 看得出 3 張舊格式圖片（照片、縮圖、筆記圖片）', cur.legacy_picture_count(f.data) == 3)
+check('v3.1 看得出 3 張舊格式圖片（照片、縮圖、筆記圖片）', cur.legacy_picture_count(f.data) == 3)
 report28 = f.upgrade_pictures()
 photo_file = f.data['characters'][0].get('photo_file', '')
 check('照片改記檔名，內容就是 v2.8 存的 JPEG',
@@ -236,10 +245,10 @@ shutil.copy2(report28['backup'], back28 / 'vault.roenc')
 seen = run_v28(back28, 'inspect')
 check('v2.8 打得開升級前備份，照片解得開', seen.get('opened') is True and seen.get('photo_size') == [1280, 720])
 seen = run_v28(d28, 'inspect')
-check('v2.8 打得開 v3.0 的資料檔（但看不到照片）', seen.get('opened') is True and seen.get('photo_size') is None)
+check('v2.8 打得開 v3.1 的資料檔（但看不到照片）', seen.get('opened') is True and seen.get('photo_size') is None)
 g = cur.Vault()
 g.open(PW)
-check('v2.8 修改後存檔，v3.0 再開時照片還在', g.data['characters'][0].get('photo_file') == photo_file
+check('v2.8 修改後存檔，v3.1 再開時照片還在', g.data['characters'][0].get('photo_file') == photo_file
       and g.data['characters'][0].get('memo') == 'v2.8 改的')
 seen = run_v28(d28, 'subheading')
 check('v2.8 開含小標題的筆記：文字保留，小標題樣式消失',
@@ -282,7 +291,7 @@ k.data['tables'].append({'name': 't', 'category': '未分類', 'columns': ['a', 
                          'column_widths': [250, 180]})
 k.save()
 seen = run_v28(d30, 'touch', v29_dir)
-check('v2.9 打得開 v3.0 的資料檔，修改後存檔', seen.get('opened') is True and seen.get('title') == 'v2.9 可攜版',
+check('v2.9 打得開 v3.1 的資料檔，修改後存檔', seen.get('opened') is True and seen.get('title') == 'v2.9 可攜版',
       str(seen.get('title')))
 m = cur.Vault()
 m.open(PW)
@@ -301,6 +310,60 @@ q = cur.Vault()
 q.open(PW)
 check('v2.4 存檔後分類順序與欄寬都還在', q.data.get('category_order') == {'notes': ['丙', '甲', '乙']}
       and q.data['tables'][0].get('column_widths') == [250, 180])
+
+# ---------------------------------------------------------------------------
+# 9. v3.1 的 OTP 金鑰（帳號上的 otp_secret）：舊版修改帳號、存檔之後還在
+# ---------------------------------------------------------------------------
+import otp
+v30_dir = tmp / 'v30_program'
+v30_dir.mkdir()
+with zipfile.ZipFile(PROJECT / 'releases' / 'v3.0-portable' / 'RO冒險筆記_v3.0_可攜版.zip') as archive:
+    for info in archive.infolist():
+        if info.filename.endswith('.py'):
+            (v30_dir / Path(info.filename).name).write_bytes(archive.read(info))
+# RFC 6238 文件裡公開的測試金鑰（不是任何人的真金鑰）；第二個帳號用「不是預設值」的寫法（存成一行 otpauth://）。
+OTP_KEY = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ'
+OTP_LINE = otp.to_stored(otp.make_entry(OTP_KEY, 8, 'SHA256'))
+d31 = tmp / 'from31' / 'data'
+d31.mkdir(parents=True)
+point(cur, d31)
+r = cur.Vault()
+r.open(PW)
+r.data['accounts'] = [{'name': '甲', 'login': LOGIN, 'password': GAME_PW, 'memo': '', 'otp_secret': OTP_KEY},
+                      {'name': '乙', 'login': 'second', 'password': 'p2', 'memo': '', 'otp_secret': OTP_LINE}]
+r.save()
+for label, program in (('v3.0', v30_dir), ('v2.9', v29_dir), ('v2.8', v28_dir)):
+    seen = run_v28(d31, 'account', program)
+    s = cur.Vault()
+    s.open(PW)
+    first, second = s.data['accounts'][0], s.data['accounts'][1]
+    check(label + ' 修改帳號後存檔，OTP 金鑰還在', seen.get('opened') is True
+          and str(seen.get('title', '')).startswith(label) and first.get('otp_secret') == OTP_KEY
+          and first.get('memo') == 'old-account-edit' and second.get('otp_secret') == OTP_LINE, str(seen.get('title')))
+check('v3.1 再開：第一個帳號算得出驗證碼，第二個帳號的設定（SHA256、8 位數）原樣讀回來',
+      otp.code_at(cur.App.account_otp(first), 2000000000) == '279037'
+      and cur.App.account_otp(second) == otp.make_entry(OTP_KEY, 8, 'SHA256'))
+point(v24, d31)
+t = v24.Vault()
+t.open(PW)
+t.data['notes'].append({'title': 'v24', 'category': '未分類', 'body': 'x', 'blocks': [{'type': 'text', 'text': 'x', 'tags': []}]})
+t.save()
+point(cur, d31)
+u = cur.Vault()
+u.open(PW)
+check('v2.4 改別的資料後存檔，OTP 金鑰還在', u.data['accounts'][0].get('otp_secret') == OTP_KEY
+      and u.data['accounts'][1].get('otp_secret') == OTP_LINE)
+# v2.4 的「修改帳號」是把整筆帳號換成表單上的四個欄位（它的寫法），不認得的鍵會不見。
+point(v24, d31)
+w = v24.Vault()
+w.open(PW)
+w.data['accounts'][0] = {'name': '甲', 'login': LOGIN, 'password': GAME_PW, 'memo': 'v2.4 改的'}
+w.save()
+point(cur, d31)
+x = cur.Vault()
+x.open(PW)
+check('已知限制：用 v2.4 修改帳號，那個帳號的 OTP 金鑰會不見（別的帳號的還在）',
+      'otp_secret' not in x.data['accounts'][0] and x.data['accounts'][1].get('otp_secret') == OTP_LINE)
 
 # ---------------------------------------------------------------------------
 # 7. 錯誤記錄不含密碼

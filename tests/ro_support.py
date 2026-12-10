@@ -123,6 +123,8 @@ class Dialogs:
         targets.append((ro_notes.filedialog, 'askopenfilenames', self._forbidden))
         targets.append((ro_notes.filedialog, 'askdirectory', self._forbidden))
         targets.append((ro_notes.ImageGrab, 'grabclipboard', self._forbidden))
+        # v3.1：「請 Windows 清空剪貼簿」也一律擋掉，測試絕不動到使用者真正的剪貼簿（要測的測試自己換成假的）。
+        targets.append((ro_notes, 'empty_system_clipboard', self._forbidden))
         for owner, name, stub in targets:
             patcher = mock.patch.object(owner, name, stub)
             patcher.start()

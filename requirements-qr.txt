@@ -1,0 +1,3 @@
+# 讀 QR 圖片用的套件（v3.1 新增）。固定版本，並核對下載檔案的 SHA-256（Windows 64 位元、Python 3.12 以上的 wheel）。
+# 換版本時：版本號和雜湊要一起換（雜湊在 PyPI 該版本的「Download files」頁面）。
+zxing-cpp==3.1.1 --hash=sha256:29f98a91148171460b47a942d137ecc90c4b8097636f23cca65263a56bb025d3

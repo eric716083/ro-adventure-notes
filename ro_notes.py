@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
-"""RO 冒險筆記 — 離線、加密的 Windows 桌面資料管理工具（v3.0 可攜版）。
+"""RO 冒險筆記 — 離線、加密的 Windows 桌面資料管理工具（v3.1 可攜版）。
 
 這個檔案放 Vault（加密、存檔、備份、還原）、圖片檔（data/images）與 App（畫面）。
 資料規則在 records.py、表格欄列運算在 table_ops.py、圖片處理在 images.py、
-表格編輯器視窗在 table_editor.py。
+表格編輯器視窗在 table_editor.py、OTP 驗證碼的規則（含讀 QR 碼）在 otp.py（v3.1）。
 角色照片用到的畫面元件也在這裡：照片框（PhotoBox）、放大檢視（PhotoViewer）、
 角色資料頁（CharacterPage），以及角色表單的照片狀態（PhotoChoice）。
 """
@@ -17,6 +17,7 @@ import re
 import secrets
 import shutil
 import sys
+import time
 import traceback
 import zipfile
 from datetime import datetime
@@ -31,6 +32,7 @@ from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 from cryptography.hazmat.primitives import hashes
 
 import images
+import otp
 import records
 import table_editor
 import table_ops
@@ -42,12 +44,18 @@ except ImportError:  # 不是 Windows（只有開發或測試時會遇到），�
     import fcntl
 
 APP = 'RO 冒險筆記'
-VERSION = 'v3.0 可攜版'
+VERSION = 'v3.1 可攜版'
 
 # 畫面字型與大小（v2.9 整體放大一級：清單與一般文字 11 → 12pt，筆記內文 12 → 13pt）。
 UI_FONT = 'Microsoft JhengHei UI'
 BASE_SIZE = 12
 BODY_SIZE = 13
+# 複製密碼或 OTP 驗證碼之後，隔幾秒嘗試把它從剪貼簿清掉（v3.1）。
+CLIPBOARD_CLEAR_SECONDS = 30
+# 畫面上的 OTP 驗證碼與倒數多久更新一次（毫秒，v3.1）。
+OTP_TICK_MS = 500
+# OTP 驗證碼用的字型（等寬，數字比較好對）。
+OTP_FONT = 'Consolas'
 
 
 def portable_base():
@@ -2387,13 +2395,78 @@ def centered_position(parent_box, size, decor, area):
     return (x, y)
 
 
+# ---------------------------------------------------------------------------
+# 視窗置頂（v3.1）：主視窗置頂時，子視窗也要跟著置頂，不然會被主視窗蓋住
+# ---------------------------------------------------------------------------
+
+def is_topmost(win):
+    """回傳視窗目前是不是「置頂」（固定在其他視窗上面）；問不到時當成不是。"""
+    try:
+        return bool(int(win.attributes('-topmost')))
+    except (tk.TclError, TypeError, ValueError):
+        return False
+
+
+def set_topmost(win, on):
+    """把視窗設成置頂（on 為 True）或取消置頂；成功回傳 True，視窗已經關掉之類的情況回傳 False。"""
+    try:
+        win.attributes('-topmost', bool(on))
+    except tk.TclError:
+        return False
+    return True
+
+
+def follow_topmost(win, anchor):
+    """讓子視窗 win 跟著主視窗 anchor 的置頂狀態：主視窗置頂時子視窗也置頂。回傳主視窗是否置頂。
+
+    主視窗置頂之後，沒有跟著置頂的子視窗（例如表格視窗、全域搜尋的結果清單）會被主視窗蓋住。
+    """
+    try:
+        on = is_topmost(anchor.winfo_toplevel())
+    except tk.TclError:
+        return False
+    if on:
+        set_topmost(win, True)
+    return on
+
+
+def empty_system_clipboard():
+    """請 Windows 把剪貼簿整個清空（v3.1）；成功回傳 True，不是 Windows 或清不掉時回傳 False（不丟錯）。
+
+    清不到的地方：Windows 的剪貼簿歷史（Win+V）與雲端剪貼簿裡已經留下的那一份。
+    """
+    if sys.platform != 'win32':
+        return False
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        user32.OpenClipboard.argtypes = (ctypes.c_void_p,)
+        opened = False
+        for _ in range(5):
+            # 別的程式正好開著剪貼簿時會失敗，隔一下再試。
+            if user32.OpenClipboard(None):
+                opened = True
+                break
+            time.sleep(0.02)
+        if not opened:
+            return False
+        try:
+            return bool(user32.EmptyClipboard())
+        finally:
+            user32.CloseClipboard()
+    except Exception:
+        return False
+
+
 def place_window(win, anchor, size=None):
     """把子視窗 win 放到主視窗 anchor 的正中央（不跑出螢幕），回傳 (x, y)。
 
     size 是 (寬, 高)：有給時一併設定視窗大小（太大時縮到螢幕放得下）；沒給時用視窗內容需要的大小。
     最好在視窗還隱藏（withdraw）時呼叫，排好位置再顯示，視窗才不會先在左上角閃一下。
+    主視窗置頂時，子視窗也跟著置頂（v3.1，見 follow_topmost）。
     """
     win.update_idletasks()
+    follow_topmost(win, anchor)
     area = work_area(anchor)
     decor = window_decor(anchor)
     if size is None:
@@ -2413,6 +2486,27 @@ def place_window(win, anchor, size=None):
     else:
         win.geometry(str(wanted[0]) + 'x' + str(wanted[1]) + '+' + str(x) + '+' + str(y))
     return (x, y)
+
+
+def keep_on_screen(win, anchor):
+    """子視窗的內容變多、視窗變大之後呼叫：下緣或右緣超出螢幕可用範圍時推回來，回傳外框左上角的位置 (x, y)。
+
+    本來就在範圍內時不動（視窗不會無故跳動）。anchor 是主視窗，用來決定是哪一個螢幕、外框有多大。
+    """
+    win.update_idletasks()
+    area = work_area(anchor)
+    side, title = window_decor(anchor)
+    try:
+        x = int(win.winfo_rootx()) - side
+        y = int(win.winfo_rooty()) - title
+        width, height = int(win.winfo_reqwidth()), int(win.winfo_reqheight())
+    except tk.TclError:
+        return None
+    new_x = max(area[0], min(x, area[2] - (width + side * 2)))
+    new_y = max(area[1], min(y, area[3] - (height + title + side)))
+    if (new_x, new_y) != (x, y):
+        win.geometry('+' + str(new_x) + '+' + str(new_y))
+    return (new_x, new_y)
 
 
 def set_named_fonts(root):
@@ -2804,6 +2898,339 @@ class CharacterPage:
 
 
 # ---------------------------------------------------------------------------
+# OTP 驗證碼的畫面元件（v3.1）
+# ---------------------------------------------------------------------------
+
+class OtpBadge:
+    """顯示一個帳號目前的 OTP 驗證碼與倒數的小區塊：「OTP  123 456  ▇▇▇░  12 秒」。
+
+    沒有驗證碼可以顯示時（沒有選帳號、帳號沒有設定 OTP），數字的位置顯示一段短短的說明。
+    """
+
+    def __init__(self, parent):
+        """在 parent 裡建立元件。只建立、不排版：由呼叫的人把 self.frame 排進版面。"""
+        self.frame = ttk.Frame(parent)
+        ttk.Label(self.frame, text='OTP').pack(side='left', padx=(0, 8))
+        self.code = tk.StringVar(master=parent)
+        ttk.Label(self.frame, textvariable=self.code, font=(OTP_FONT, BASE_SIZE + 5, 'bold'),
+                  foreground='#9d6478').pack(side='left')
+        self.bar = ttk.Progressbar(self.frame, orient='horizontal', length=90, mode='determinate',
+                                   style='Otp.Horizontal.TProgressbar')
+        self.bar.pack(side='left', padx=(12, 6))
+        self.left = tk.StringVar(master=parent)
+        ttk.Label(self.frame, textvariable=self.left, width=6).pack(side='left')
+        # 目前有沒有在顯示驗證碼（有的話主程式要每隔一下更新一次）。
+        self.active = False
+        self.clear()
+
+    def show(self, entry, now):
+        """顯示 entry（一筆 OTP 設定）在時間 now 的驗證碼，以及這一組還剩幾秒。"""
+        remaining = otp.seconds_left(entry, now)
+        self.code.set(otp.format_code(otp.code_at(entry, now)))
+        self.bar.configure(maximum=entry['period'], value=remaining)
+        self.left.set(str(remaining) + ' 秒')
+        self.active = True
+
+    def clear(self, note='—'):
+        """不顯示驗證碼：數字的位置改顯示 note（短短的說明），倒數歸零。"""
+        self.code.set(note)
+        self.bar.configure(value=0)
+        self.left.set('')
+        self.active = False
+
+
+class OtpDialog:
+    """「設定 OTP」視窗：替一個帳號設定、更換或移除 OTP 金鑰。
+
+    金鑰有三種給法：貼上金鑰本身、貼上 otpauth:// 開頭的文字、讀取 QR 碼圖片
+    （Google Authenticator「轉移帳戶」匯出的 QR 碼，或綁定 OTP 時網站顯示的 QR 碼；選圖檔或貼上截圖）。
+    一張「轉移帳戶」的 QR 碼裡可以有好幾個帳戶，這時要在清單上選一個。
+    選定之後視窗會顯示現在的驗證碼，讓使用者和手機上的比對。
+
+    按下「儲存」或確認「移除 OTP」後視窗關閉，結果放在 self.result：
+    ('set', 要存進帳號的文字)、('remove', None)，取消時是 None。真正寫進資料的是 App.apply_account_otp。
+    """
+
+    # 說明文字自己斷行（每一行都比 WRAP 短）：Tk 自動換行只會在空白的地方斷，中英文夾雜時會斷得很怪。
+    GUIDE = ('金鑰有兩種給法：\n'
+             '① 貼上 OTP 金鑰（綁定時顯示的那一串英數字），或 otpauth:// 開頭的文字。\n'
+             '② 讀取 QR 碼圖片：手機的 Google Authenticator →「轉移帳戶」→「匯出帳戶」，\n'
+             '　 把畫面上 QR 碼的截圖或照片傳到電腦，再按「選擇 QR 圖片」或「貼上 QR 截圖」。')
+    EMPTY_PREVIEW = '貼上金鑰或讀取 QR 圖片之後，這裡會顯示驗證碼，讓你和手機上的比對。'
+    NOTHING_USABLE = '讀到的帳戶都是這個程式不支援的類型（計次型的 HOTP，或不支援的演算法），\n沒有可以用的。'
+    NOT_OTP_QR = ('這張圖片裡的 QR 碼不是 OTP 的設定。\n'
+                  '請用 Google Authenticator「轉移帳戶」→「匯出帳戶」畫面上的 QR 碼，\n'
+                  '或綁定 OTP 時網站顯示的 QR 碼。')
+    NO_QR = '這張圖片裡找不到 QR 碼。\n請確認整個 QR 碼都在圖片裡、沒有被裁掉或反光，再試一次。'
+    IMAGE_REMINDER = '這張 QR 圖片等於金鑰本身，設定完成後請把圖片刪掉（傳輸留下的副本也是）。'
+    WRAP = 640
+
+    def __init__(self, app, account):
+        """建立並顯示視窗。app 是主程式（App），account 是要設定的帳號（dict，這裡只讀不改）。"""
+        self.app = app
+        self.account = account
+        self.result = None
+        # 目前讀到、可以選的 OTP 設定；略過了幾個不支援的帳戶；輸入的文字解不開時的原因。
+        self.entries = []
+        self.skipped = 0
+        self.problem = ''
+        # 最近一次是不是從圖片讀到的（是的話提醒把圖片刪掉）。
+        self.from_image = False
+        # 程式自己把文字填進金鑰欄時為 True，這時不重新解讀。
+        self._filling = False
+        parent = app.root
+        self.win = tk.Toplevel(parent)
+        # 先隱藏，內容建好、放到主視窗正中央之後才顯示。
+        self.win.withdraw()
+        self.win.title('設定 OTP')
+        self.win.resizable(False, False)
+        self.win.transient(parent)
+        body = ttk.Frame(self.win, padding=(18, 14))
+        body.pack(fill='both', expand=True)
+        ttk.Label(body, text='帳號：' + str(account.get('name', '')) + '（' + self.state_text() + '）',
+                  font=(UI_FONT, BASE_SIZE, 'bold')).grid(row=0, column=0, columnspan=3, sticky='w')
+        ttk.Label(body, text=self.GUIDE, wraplength=self.WRAP, justify='left').grid(
+            row=1, column=0, columnspan=3, sticky='w', pady=(6, 12))
+        ttk.Label(body, text='OTP 金鑰').grid(row=2, column=0, sticky='w')
+        self.text = tk.StringVar(master=self.win)
+        self.entry = ttk.Entry(body, textvariable=self.text, width=44, show='●')
+        self.entry.grid(row=2, column=1, sticky='we', padx=8)
+        self.reveal = tk.BooleanVar(master=self.win, value=False)
+        ttk.Checkbutton(body, text='顯示', variable=self.reveal, command=self.toggle_reveal).grid(
+            row=2, column=2, sticky='w')
+        tools = ttk.Frame(body)
+        tools.grid(row=3, column=0, columnspan=3, sticky='w', pady=(10, 0))
+        ttk.Button(tools, text='選擇 QR 圖片', command=self.pick_image).pack(side='left', padx=(0, 6))
+        ttk.Button(tools, text='貼上 QR 截圖', command=self.paste_image).pack(side='left')
+        # 讀到幾個帳戶、要不要選的說明；有好幾個帳戶時下面才出現清單。
+        self.note = tk.StringVar(master=self.win)
+        self.note_label = ttk.Label(body, textvariable=self.note, wraplength=self.WRAP, justify='left')
+        self.choices = tk.Listbox(body, height=5, exportselection=False, activestyle='none',
+                                  font=(UI_FONT, BASE_SIZE), bg='#fff9f6', fg='#765661',
+                                  selectbackground='#e8cbd2', selectforeground='#593b48', relief='flat',
+                                  highlightthickness=1, highlightbackground='#d8c3ba')
+        self.choices.bind('<<ListboxSelect>>', lambda event: self.refresh_preview())
+        self.preview = tk.StringVar(master=self.win)
+        ttk.Label(body, textvariable=self.preview, wraplength=self.WRAP, justify='left').grid(
+            row=6, column=0, columnspan=3, sticky='w', pady=(12, 0))
+        self.error = tk.StringVar(master=self.win)
+        self.error_label = ttk.Label(body, textvariable=self.error, foreground='#b03a4a',
+                                     wraplength=self.WRAP, justify='left')
+        buttons = ttk.Frame(body)
+        buttons.grid(row=8, column=0, columnspan=3, sticky='e', pady=(14, 0))
+        ttk.Button(buttons, text='取消', command=self.cancel).pack(side='left', padx=4)
+        self.remove_button = ttk.Button(buttons, text='移除 OTP', command=self.remove)
+        self.remove_button.pack(side='left', padx=4)
+        if not account.get('otp_secret'):
+            self.remove_button.state(['disabled'])
+        ttk.Button(buttons, text='儲存', command=self.submit, style='Accent.TButton').pack(side='left', padx=4)
+        self.text.trace_add('write', lambda *_: self.on_text_changed())
+        self.win.bind('<Return>', lambda event: self.submit())
+        self.win.bind('<Escape>', lambda event: self.cancel())
+        self.win.bind('<Destroy>', self.on_destroyed)
+        # 登記到主程式：主程式每隔一下會來更新這裡的驗證碼預覽（見 App.refresh_otp_display）。
+        app.otp_dialog = self
+        self.refresh_preview()
+        show_window(self.win, parent)
+        self.entry.focus_set()
+
+    def state_text(self):
+        """回傳這個帳號目前的 OTP 狀態（顯示在視窗最上面）。"""
+        stored = self.account.get('otp_secret')
+        if otp.from_stored(stored) is not None:
+            return '已經設定 OTP，儲存新的金鑰會取代原本的'
+        if stored:
+            return '原本的 OTP 金鑰內容壞掉了，請重新設定'
+        return '還沒有設定 OTP'
+
+    def on_destroyed(self, event=None):
+        """視窗關閉時從主程式的登記拿掉（只處理視窗本身的事件，不理裡面的元件）。"""
+        if event is not None and event.widget is not self.win:
+            return
+        if getattr(self.app, 'otp_dialog', None) is self:
+            self.app.otp_dialog = None
+
+    def toggle_reveal(self):
+        """勾選「顯示」時把金鑰顯示成文字，取消勾選時遮回圓點。"""
+        self.entry.configure(show='' if self.reveal.get() else '●')
+
+    def show_error(self, message):
+        """把錯誤訊息顯示在視窗裡（按鈕上方），回傳 False。"""
+        self.error.set(message)
+        self.error_label.grid(row=7, column=0, columnspan=3, sticky='w', pady=(8, 0))
+        keep_on_screen(self.win, self.app.root)
+        return False
+
+    def hide_error(self):
+        """收起視窗裡的錯誤訊息。"""
+        self.error.set('')
+        self.error_label.grid_remove()
+
+    def on_text_changed(self):
+        """金鑰欄的文字改變（打字或貼上）：重新解讀成 OTP 設定。程式自己填入文字時不處理。"""
+        if self._filling:
+            return
+        self.hide_error()
+        text = clean_text(self.text.get()).strip()
+        if not text:
+            self.set_entries([], 0)
+            return
+        try:
+            entries, skipped = otp.parse_text(text)
+        except otp.OtpError as exc:
+            self.set_entries([], 0, str(exc))
+            return
+        self.set_entries(entries, skipped, '' if entries else self.NOTHING_USABLE)
+
+    def set_entries(self, entries, skipped, problem='', from_image=False):
+        """換上一批讀到的 OTP 設定，更新說明、清單（有好幾個帳戶時才出現）與驗證碼預覽。
+
+        skipped 是略過的帳戶個數（不支援的類型）；problem 是解不開時的原因；from_image 表示是從圖片讀到的。
+        """
+        self.entries = list(entries)
+        self.skipped = int(skipped)
+        self.problem = problem
+        self.from_image = bool(from_image) and bool(self.entries)
+        self.choices.delete(0, 'end')
+        lines = []
+        if len(self.entries) > 1:
+            for entry in self.entries:
+                self.choices.insert('end', otp.entry_label(entry))
+            lines.append('讀到 ' + str(len(self.entries)) + ' 個帳戶，請選擇這個遊戲帳號要用的那一個：')
+        elif self.entries and self.from_image:
+            lines.append('已經從圖片讀到 1 個帳戶：' + otp.entry_label(self.entries[0]))
+        if self.entries and self.skipped:
+            lines.append('（另外有 ' + str(self.skipped) + ' 個帳戶是不支援的類型，已經略過。）')
+        if self.from_image:
+            lines.append(self.IMAGE_REMINDER)
+        self.note.set('\n'.join(lines))
+        if lines:
+            self.note_label.grid(row=4, column=0, columnspan=3, sticky='w', pady=(10, 0))
+        else:
+            self.note_label.grid_remove()
+        if len(self.entries) > 1:
+            self.choices.grid(row=5, column=0, columnspan=3, sticky='we', pady=(6, 0))
+        else:
+            self.choices.grid_remove()
+        self.refresh_preview()
+        # 視窗因為多了說明與清單而變高時，不要讓下面的按鈕跑出螢幕。
+        keep_on_screen(self.win, self.app.root)
+
+    def chosen(self):
+        """回傳目前要用的那一筆 OTP 設定；還沒有（沒輸入、解不開、有好幾個卻還沒選）時回傳 None。"""
+        if len(self.entries) == 1:
+            return self.entries[0]
+        picked = self.choices.curselection()
+        if len(self.entries) > 1 and picked and int(picked[0]) < len(self.entries):
+            return self.entries[int(picked[0])]
+        return None
+
+    def refresh_preview(self):
+        """更新「驗證碼預覽」那一行：選定了金鑰就顯示現在的驗證碼與剩下的秒數，否則顯示該做什麼。"""
+        entry = self.chosen()
+        if entry is not None:
+            now = self.app.otp_now()
+            text = ('驗證碼預覽：' + otp.format_code(otp.code_at(entry, now))
+                    + '（還有 ' + str(otp.seconds_left(entry, now)) + ' 秒）\n'
+                    + '請和手機上顯示的驗證碼比對，數字一樣才是對的。')
+        elif len(self.entries) > 1:
+            text = '請在上面的清單選一個帳戶，這裡會顯示它的驗證碼。'
+        elif self.problem:
+            text = self.problem
+        else:
+            text = self.EMPTY_PREVIEW
+        self.preview.set(text)
+
+    def use_image(self, source):
+        """從一張圖片（檔案路徑或 PIL.Image）讀出 QR 碼裡的 OTP 設定並填進視窗；回傳是否讀到。
+
+        讀不到（不是圖片、沒有 QR 碼、QR 碼不是 OTP 的設定）時在視窗裡顯示原因，原本填的內容不變。
+        """
+        self.hide_error()
+        try:
+            texts = otp.qr_texts(images.open_image(source))
+        except otp.OtpError as exc:
+            return self.show_error(str(exc))
+        except ValueError as exc:
+            return self.show_error('無法使用這張圖片：' + str(exc))
+        if not texts:
+            return self.show_error(self.NO_QR)
+        entries = []
+        skipped = 0
+        problem = ''
+        for text in texts:
+            if not text.strip().lower().startswith('otpauth'):
+                continue
+            try:
+                found, missed = otp.parse_text(text)
+            except otp.OtpError as exc:
+                problem = problem or str(exc)
+                continue
+            entries.extend(found)
+            skipped += missed
+        if not entries:
+            return self.show_error(problem or (self.NOTHING_USABLE if skipped else self.NOT_OTP_QR))
+        # 只有一個帳戶時把它填進金鑰欄（遮著的）；有好幾個時金鑰欄留空，由清單決定。
+        self._filling = True
+        try:
+            self.text.set(otp.to_stored(entries[0]) if len(entries) == 1 else '')
+        finally:
+            self._filling = False
+        self.set_entries(entries, skipped, from_image=True)
+        return True
+
+    def pick_image(self):
+        """「選擇 QR 圖片」：選一個圖片檔，讀出裡面的 QR 碼。沒有選檔案時回傳 False。"""
+        path = filedialog.askopenfilename(parent=self.win, title='選擇 QR 碼的圖片', filetypes=PICTURE_FILE_TYPES)
+        if not path:
+            return False
+        return self.use_image(path)
+
+    def paste_image(self):
+        """「貼上 QR 截圖」：讀出剪貼簿裡那張圖片的 QR 碼；剪貼簿裡沒有圖片時提示。"""
+        clip = self.app.clipboard_image()
+        if clip is None:
+            messagebox.showinfo('提示', '剪貼簿裡沒有圖片。\n請先複製 QR 碼的圖片（或用 Win+Shift+S 截圖），再按「貼上 QR 截圖」。',
+                                parent=self.win)
+            return False
+        return self.use_image(clip)
+
+    def submit(self):
+        """按下「儲存」：還沒有選定金鑰時顯示原因並留在視窗（回傳 False）；選定了就記下結果並關閉（回傳 True）。"""
+        entry = self.chosen()
+        if entry is None:
+            if len(self.entries) > 1:
+                return self.show_error('請先在清單上選一個帳戶（這個遊戲帳號要用的那一個）。')
+            if self.problem:
+                return self.show_error(self.problem)
+            return self.show_error('請貼上 OTP 金鑰，或讀取 QR 圖片。\n要拿掉這個帳號的 OTP，請按「移除 OTP」。')
+        self.result = ('set', otp.to_stored(entry))
+        self.win.destroy()
+        return True
+
+    def remove(self):
+        """按下「移除 OTP」：確認之後記下結果並關閉（回傳 True）；帳號本來就沒有金鑰或使用者反悔時回傳 False。"""
+        if not self.account.get('otp_secret'):
+            return False
+        sure = messagebox.askyesno(
+            '移除 OTP',
+            '確定要拿掉「' + str(self.account.get('name', '')) + '」的 OTP 金鑰嗎？\n\n'
+            '拿掉之後，這個程式就不能再產生這個帳號的驗證碼。\n'
+            '手機上的 Google Authenticator 不受影響。\n'
+            '如果手機上也已經沒有這個帳號，就只能到遊戲官網重新申請 OTP。',
+            default='no', parent=self.win)
+        if not sure:
+            return False
+        self.result = ('remove', None)
+        self.win.destroy()
+        return True
+
+    def cancel(self):
+        """按下「取消」或 Esc：不留結果，直接關閉。"""
+        self.win.destroy()
+
+
+# ---------------------------------------------------------------------------
 # 表格編輯器的登記協定（App.table_editors）
 # ---------------------------------------------------------------------------
 #
@@ -2831,6 +3258,9 @@ class App:
     """
 
     ACCOUNT_FIELDS = [('name', '帳號暱稱'), ('login', '登入帳號'), ('password', '登入密碼'), ('memo', '備註')]
+    # 「視窗置頂」按鈕上的文字（關、開）。
+    TOPMOST_OFF_TEXT = '視窗置頂'
+    TOPMOST_ON_TEXT = '✓ 視窗置頂'
 
     def __init__(self, root, vault=None):
         """建立主視窗。vault 可以傳入已經開啟的 Vault（測試用）；沒有傳就詢問主密碼解鎖。"""
@@ -2857,6 +3287,13 @@ class App:
         self.sort_state = sort_state_from(self.settings)
         # 各清單的排序方式要記在哪個名稱底下 → 那張清單的欄位標題（建立清單時登記）。
         self.sort_columns = {}
+        # v3.1：視窗是不是置頂；OTP 更新與清剪貼簿的計時工作；剛複製、時間到要清掉的那段文字；開著的「設定 OTP」視窗。
+        self.topmost = False
+        self._otp_job = None
+        self._clipboard_job = None
+        self._copied_secret = None
+        self._copied_what = ''
+        self.otp_dialog = None
         self.vault = vault if vault is not None else Vault()
         if self.vault.data is None:
             self.unlock()
@@ -2867,6 +3304,10 @@ class App:
             return
         self.build()
         root.protocol('WM_DELETE_WINDOW', self.on_close)
+        # v3.1：主視窗不見時取消還沒執行的計時工作；上次開著「視窗置頂」的話這次照舊。
+        root.bind('<Destroy>', self.on_root_destroyed, add='+')
+        if self.settings.get('topmost') is True:
+            self.apply_topmost(True)
         self.ready = True
         if vault is None:
             # 正式啟動時：畫面出來之後再清理沒人用的圖片（一天最多一次，見 clean_pictures_quietly）。
@@ -3149,12 +3590,17 @@ class App:
         return True
 
     def sensitive_strings(self):
-        """回傳不可以出現在錯誤記錄檔裡的字串（所有帳號的登入帳號與密碼），給錯誤回報遮蔽用。"""
+        """回傳不可以出現在錯誤記錄檔裡的字串（所有帳號的登入帳號、密碼與 OTP 金鑰），給錯誤回報遮蔽用。"""
         words = []
         for account in (self.data or {}).get('accounts', []):
             if isinstance(account, dict):
                 words.append(account.get('password'))
                 words.append(account.get('login'))
+                # v3.1：OTP 金鑰（存的那一行，以及裡面的金鑰本身）。
+                words.append(account.get('otp_secret'))
+                entry = otp.from_stored(account.get('otp_secret'))
+                if entry is not None:
+                    words.append(entry['secret'])
         return [str(word) for word in words if word]
 
     def hint(self, text, parent=None):
@@ -3246,12 +3692,103 @@ class App:
             return False
         return True
 
-    def copy(self, text):
-        """把文字放進剪貼簿，並在狀態列提醒剪貼簿可能被其他程式讀取。"""
+    def copy(self, text, secret=False, what=''):
+        """把文字放進剪貼簿，並在狀態列提醒剪貼簿可能被其他程式讀取。
+
+        secret 為 True（密碼、OTP 驗證碼）時，CLIPBOARD_CLEAR_SECONDS 秒後會嘗試把它從剪貼簿清掉
+        （v3.1，見 clear_copied_secret）；what 是狀態列上對這段文字的稱呼（例如「密碼」）。
+        複製不需要清除的文字（登入帳號）時，之前排定的清除一併取消：剪貼簿裡已經不是那段密碼了。
+        """
+        self.cancel_clipboard_clear()
         self.root.clipboard_clear()
         self.root.clipboard_append(text)
         self.root.update()
-        self.status.set('已複製到剪貼簿（請留意其他程式可能讀取剪貼簿）')
+        if secret and text:
+            self._copied_secret = text
+            self._copied_what = what
+            self._clipboard_job = self.root.after(int(CLIPBOARD_CLEAR_SECONDS * 1000), self.clear_copied_secret)
+            self.status.set('已複製' + what + '，' + str(CLIPBOARD_CLEAR_SECONDS)
+                            + ' 秒後會嘗試清除剪貼簿（剪貼簿歷史 Win+V 清不到；其他程式也可能讀取剪貼簿）')
+        else:
+            self.status.set('已複製到剪貼簿（請留意其他程式可能讀取剪貼簿）')
+
+    def cancel_clipboard_clear(self):
+        """取消排定的「清除剪貼簿」，並忘掉剛才複製的那段文字（不動剪貼簿）。"""
+        job, self._clipboard_job = self._clipboard_job, None
+        self._copied_secret = None
+        if job is not None:
+            try:
+                self.root.after_cancel(job)
+            except tk.TclError:
+                pass
+
+    def clear_copied_secret(self):
+        """時間到（或程式要關閉）時嘗試清除剪貼簿，回傳是否清除（v3.1）。
+
+        剪貼簿裡還是剛才複製的那一段（密碼或 OTP 驗證碼）才清掉；使用者已經複製了別的東西就不動。
+        Windows 的剪貼簿歷史（Win+V）裡已經留下的那一份清不到。
+        """
+        secret, what = self._copied_secret, self._copied_what
+        self.cancel_clipboard_clear()
+        if not secret:
+            return False
+        try:
+            current = self.root.clipboard_get()
+        except tk.TclError:
+            # 剪貼簿是空的，或裡面不是文字（例如使用者後來複製了一張圖）。
+            return False
+        if current != secret:
+            return False
+        if not empty_system_clipboard():
+            try:
+                self.root.clipboard_clear()
+                self.root.update()
+            except tk.TclError:
+                return False
+        self.set_status('已清除剪貼簿裡的' + (what or '內容') + '（剪貼簿歷史 Win+V 裡的要自己清）')
+        return True
+
+    def cancel_timers(self):
+        """取消還沒執行的計時工作（OTP 的更新、清除剪貼簿）；不動剪貼簿。"""
+        job, self._otp_job = self._otp_job, None
+        if job is not None:
+            try:
+                self.root.after_cancel(job)
+            except tk.TclError:
+                pass
+        self.cancel_clipboard_clear()
+
+    def on_root_destroyed(self, event=None):
+        """主視窗被銷毀時取消計時工作，免得視窗不見之後才被叫到（只處理主視窗本身的事件）。"""
+        if event is not None and event.widget is not self.root:
+            return
+        self.cancel_timers()
+
+    # ----------------------------------------------------------------- 視窗置頂（v3.1）
+
+    def toggle_topmost(self):
+        """按下「視窗置頂」：開著就關掉、關著就打開，並記在設定裡（下次開啟照舊）。回傳新的狀態。"""
+        return self.apply_topmost(not self.topmost, remember=True)
+
+    def apply_topmost(self, on, remember=False):
+        """把主視窗設成置頂（on 為 True）或取消，已經開著的子視窗一起跟著改，並更新按鈕的樣子。回傳新的狀態。
+
+        remember 為 True 時把狀態寫進 data/settings.json；寫不進去也照樣生效，只是下次開啟不會記得。
+        """
+        self.topmost = bool(on)
+        set_topmost(self.root, self.topmost)
+        for widget in walk_widgets(self.root):
+            if isinstance(widget, tk.Toplevel) and widget is not self.root:
+                set_topmost(widget, self.topmost)
+        button = getattr(self, 'topmost_button', None)
+        if button is not None:
+            button.configure(text=self.TOPMOST_ON_TEXT if self.topmost else self.TOPMOST_OFF_TEXT,
+                             style='StyleOn.TButton' if self.topmost else 'TButton')
+        if remember:
+            self.settings['topmost'] = self.topmost
+            save_settings(self.settings)
+            self.set_status('視窗置頂：' + ('已開啟（這個視窗會固定在其他視窗上面）' if self.topmost else '已關閉'))
+        return self.topmost
 
     def build(self):
         """建立主視窗的外觀：配色與字型、標題列、右上角的按鈕、六個分頁與狀態列。"""
@@ -3283,6 +3820,8 @@ class App:
         style.configure('TScrollbar',background='#edd9dc',troughcolor='#fff8f6')
         style.configure('Move.TButton',padding=(4,5),font=('Segoe UI Symbol',BASE_SIZE+2))
         style.configure('Status.TLabel',background='#efe1e2',foreground='#765d65',padding=(16,8))
+        # v3.1：OTP 倒數的進度條。
+        style.configure('Otp.Horizontal.TProgressbar',troughcolor='#f3e6e6',background='#d9a3b4',bordercolor='#d7c0b9',lightcolor='#e4b8c5',darkcolor='#c98ea1')
         header=tk.Frame(self.root,bg='#f1dfe1',height=92,highlightbackground='#c8b7a5',highlightthickness=2)
         header.pack(fill='x');header.pack_propagate(False)
         title=tk.Frame(header,bg='#f1dfe1');title.pack(side='left',padx=22,pady=9)
@@ -3292,6 +3831,9 @@ class App:
         ttk.Button(actions,text='變更主密碼',command=self.change_master_password).pack(side='right',padx=4)
         ttk.Button(actions,text='備份資料',command=self.backup).pack(side='right',padx=4)
         ttk.Button(actions,text='還原備份',command=self.restore).pack(side='right',padx=4)
+        # v3.1：「視窗置頂」開關，按一下固定在其他視窗上面，再按一下取消。
+        self.topmost_button=ttk.Button(actions,text=self.TOPMOST_OFF_TEXT,command=self.toggle_topmost)
+        self.topmost_button.pack(side='right',padx=4)
         self.nb=ttk.Notebook(self.root);self.nb.pack(fill='both',expand=True,padx=16,pady=(10,6))
         self.pages={}
         for name in ('冒險總覽','角色資料','貓貓航空﹉∥','遊戲筆記','帳號管理'):
@@ -3518,17 +4060,25 @@ class App:
     def account_page(self):
         """建立「帳號管理」分頁：工具列、帳號清單，以及所選帳號旗下的角色清單。"""
         p = self.pages['帳號管理']
-        ttk.Label(p, text='✦  冒險者帳號簿', font=(UI_FONT, 18, 'bold')).pack(anchor='w', pady=(0, 6))
+        title = ttk.Frame(p)
+        title.pack(fill='x', pady=(0, 6))
+        ttk.Label(title, text='✦  冒險者帳號簿', font=(UI_FONT, 18, 'bold')).pack(side='left')
+        # v3.1：標題列的右邊是所選帳號的 OTP 驗證碼與倒數，以及「設定 OTP」。
+        # （「設定 OTP」不常用，放這裡；工具列只多一顆「複製 OTP」，視窗縮到最小也放得下。）
+        ttk.Button(title, text='設定 OTP', command=self.setup_account_otp).pack(side='right', padx=(10, 4))
+        self.account_otp_badge = OtpBadge(title)
+        self.account_otp_badge.frame.pack(side='right')
         ttk.Label(p, text='一組帳密可連結多隻角色；選取帳號可查看旗下角色。清單不顯示密碼。'
                           'Ctrl 或 Shift 可多選；點欄位標題可排序。').pack(anchor='w', pady=(0, 6))
         bar = ttk.Frame(p)
         bar.pack(fill='x', pady=6)
         buttons = [('新增帳號', self.add_account), ('修改', self.edit_account), ('刪除', self.delete_account),
-                   ('複製帳號', lambda: self.copy_account(False)), ('複製密碼', lambda: self.copy_account(True))]
+                   ('複製帳號', lambda: self.copy_account(False)), ('複製密碼', lambda: self.copy_account(True)),
+                   ('複製 OTP', self.copy_account_otp)]
         for label, action in buttons:
             style = 'Accent.TButton' if label.startswith('新增') else 'TButton'
             ttk.Button(bar, text=label, command=action, style=style).pack(side='left', padx=4)
-        self.accounts_tree = self.tree(p, ['暱稱', '登入帳號', '角色數', '備註'], [180, 250, 100, 350],
+        self.accounts_tree = self.tree(p, ['暱稱', '登入帳號', '角色數', 'OTP', '備註'], [180, 250, 90, 70, 330],
                                        selectmode='extended', sort_key='accounts')
         self.accounts_tree.bind('<<TreeviewSelect>>', self.show_account_characters)
         self.accounts_tree.bind(
@@ -3552,7 +4102,8 @@ class App:
         for index, account in enumerate(self.data['accounts']):
             name = account.get('name', '')
             linked = sum(c.get('account') == name for c in self.data['characters'])
-            rows.append((str(index), (name, account.get('login', ''), linked, account.get('memo', '')), account))
+            rows.append((str(index), (name, account.get('login', ''), linked, self.otp_mark(account),
+                                      account.get('memo', '')), account))
         self.fill_tree(self.accounts_tree, self.arrange_rows('accounts', rows))
         self.show_account_characters()
 
@@ -3572,6 +4123,8 @@ class App:
                 if c.get('account') == name:
                     levels = str(c.get('base', '—')) + ' / ' + str(c.get('joblv', '—'))
                     t.insert('', 'end', values=(c.get('name', ''), c.get('job', ''), levels))
+        # v3.1：選取的帳號變了，右上角的 OTP 驗證碼跟著換。
+        self.refresh_otp_display()
 
     def validate_account(self, fields, index=None):
         """檢查帳號表單，回傳錯誤訊息或 None。index 是正在修改的帳號位置，新增時為 None（D-17、D-23）。"""
@@ -3639,7 +4192,148 @@ class App:
             return self.hint('請先選擇帳號。')
         if len(indexes) > 1:
             return self.only_one_hint(len(indexes), '帳號')
-        self.copy(self.data['accounts'][indexes[0]].get('password' if secret else 'login', ''))
+        self.copy(self.data['accounts'][indexes[0]].get('password' if secret else 'login', ''),
+                  secret=bool(secret), what='密碼' if secret else '')
+
+    # ----------------------------------------------------------------- OTP 驗證碼（v3.1）
+
+    def otp_now(self):
+        """回傳現在的時間（Unix 秒），算 OTP 驗證碼用。獨立成一個方法，測試可以換成固定的時間。"""
+        return time.time()
+
+    @staticmethod
+    def account_otp(account):
+        """回傳帳號的 OTP 設定（見 otp.from_stored）；沒有設定或內容壞掉時回傳 None。"""
+        if not isinstance(account, dict):
+            return None
+        return otp.from_stored(account.get('otp_secret'))
+
+    def otp_mark(self, account):
+        """回傳帳號清單「OTP」欄要顯示的記號：設定好了是 ✓，內容壞掉是 ⚠，沒有設定是空白。"""
+        if self.account_otp(account) is not None:
+            return '✓'
+        return '⚠' if account.get('otp_secret') else ''
+
+    def airline_account_record(self):
+        """回傳目前設定的航空帳號（dict）；沒有設定、或那個帳號已經不在時回傳 None。"""
+        name = self.data.get('airline_account', '')
+        return next((a for a in self.data['accounts'] if a.get('name') == name), None)
+
+    def refresh_otp_display(self):
+        """更新畫面上的 OTP 驗證碼與倒數：帳號管理（所選帳號）、貓貓航空（航空帳號）、開著的「設定 OTP」視窗。
+
+        只要有一個地方正在顯示驗證碼，就排定 OTP_TICK_MS 毫秒後再更新一次；都沒有時停止計時。
+        """
+        now = self.otp_now()
+        active = False
+        badge = getattr(self, 'account_otp_badge', None)
+        if badge is not None:
+            accounts = self.data['accounts']
+            indexes = [i for i in self.selected_indexes(self.accounts_tree) if i < len(accounts)]
+            entry = self.account_otp(accounts[indexes[0]]) if len(indexes) == 1 else None
+            if entry is not None:
+                badge.show(entry, now)
+                active = True
+            else:
+                badge.clear('未設定' if len(indexes) == 1 else '—')
+        badge = getattr(self, 'air_otp_badge', None)
+        if badge is not None:
+            account = self.airline_account_record()
+            entry = self.account_otp(account)
+            if entry is not None:
+                badge.show(entry, now)
+                active = True
+            else:
+                badge.clear('未設定' if account is not None else '—')
+        form = self.otp_dialog
+        if form is not None:
+            form.refresh_preview()
+            active = active or form.chosen() is not None
+        if not active:
+            job, self._otp_job = self._otp_job, None
+            if job is not None:
+                self.root.after_cancel(job)
+        elif self._otp_job is None:
+            self._otp_job = self.root.after(OTP_TICK_MS, self.otp_tick)
+
+    def otp_tick(self):
+        """計時到了：更新一次 OTP 的顯示（需要的話會再排下一次）。主視窗已經不在時不做事。"""
+        self._otp_job = None
+        try:
+            if self.root.winfo_exists():
+                self.refresh_otp_display()
+        except tk.TclError:
+            pass
+
+    def copy_otp_of(self, account, missing_hint):
+        """把一個帳號現在的 OTP 驗證碼複製到剪貼簿（30 秒後嘗試清除）；帳號沒有設定 OTP 時提示 missing_hint。
+
+        回傳複製的驗證碼；沒有複製時回傳 None。
+        """
+        entry = self.account_otp(account)
+        if entry is None:
+            self.hint(missing_hint)
+            return None
+        now = self.otp_now()
+        code = otp.code_at(entry, now)
+        self.copy(code, secret=True,
+                  what=' OTP 驗證碼（這一組還有 ' + str(otp.seconds_left(entry, now)) + ' 秒有效）')
+        self._copied_what = ' OTP 驗證碼'
+        return code
+
+    def copy_account_otp(self):
+        """「複製 OTP」：把選取帳號現在的驗證碼複製到剪貼簿；一次只能複製一個帳號的。"""
+        indexes = self.selected_indexes(self.accounts_tree)
+        if not indexes:
+            return self.hint('請先選擇帳號。')
+        if len(indexes) > 1:
+            return self.only_one_hint(len(indexes), '帳號')
+        return self.copy_otp_of(self.data['accounts'][indexes[0]],
+                                '這個帳號還沒有設定 OTP。\n請按「設定 OTP」，貼上金鑰或讀取 QR 圖片。')
+
+    def setup_account_otp(self):
+        """「設定 OTP」：替選取的帳號設定、更換或移除 OTP 金鑰（一次一個帳號）。回傳資料有沒有更動。"""
+        index = self.pick_one(self.accounts_tree, '帳號', action='設定 OTP ')
+        if index is None:
+            return False
+        form = OtpDialog(self, self.data['accounts'][index])
+        # 視窗一開就更新一次（開始計時），驗證碼預覽才會跟著時間走。
+        self.refresh_otp_display()
+        self.root.wait_window(form.win)
+        self.refresh_otp_display()
+        return self.apply_account_otp(index, form.result)
+
+    def apply_account_otp(self, index, result):
+        """把「設定 OTP」視窗的結果寫進帳號並存檔，回傳資料有沒有更動。
+
+        result 是 ('set', 要存的文字) 或 ('remove', None)；None（取消）或內容和原本一樣時不做事。
+        帳號原本就有金鑰（更換或移除）時先做操作前備份：金鑰弄丟了就只能到遊戲官網重新申請 OTP。
+        帳號上只動 otp_secret 這一個鍵，其他的鍵原樣保留。
+        """
+        if not result:
+            return False
+        action, value = result
+        account = self.data['accounts'][index]
+        old = account.get('otp_secret')
+        if action == 'set':
+            if not value or value == old:
+                return False
+        elif not old:
+            return False
+        if old:
+            self.backup_before('更換OTP' if action == 'set' else '移除OTP')
+        if action == 'set':
+            account['otp_secret'] = value
+        else:
+            account.pop('otp_secret', None)
+        saved = self.save()
+        self.refresh_all()
+        self.select_item(self.accounts_tree, str(index))
+        self.refresh_otp_display()
+        if saved:
+            self.set_status('✦ 已' + ('設定' if action == 'set' else '移除') + '「' + str(account.get('name', ''))
+                            + '」的 OTP')
+        return True
 
     # ----------------------------------------------------------------- 角色資料
 
@@ -4657,7 +5351,12 @@ class App:
     def airline_page(self):
         """建立「貓貓航空」分頁：航空帳號選擇、搜尋列、工具列與航點清單。"""
         p = self.pages['貓貓航空﹉∥']
-        ttk.Label(p, text='✈  貓貓航空﹉∥   /   傳送航線管理', font=(UI_FONT, 16, 'bold')).pack(anchor='w')
+        title = ttk.Frame(p)
+        title.pack(fill='x')
+        ttk.Label(title, text='✈  貓貓航空﹉∥   /   傳送航線管理', font=(UI_FONT, 16, 'bold')).pack(side='left')
+        # v3.1：標題列的右邊是航空帳號的 OTP 驗證碼與倒數。
+        self.air_otp_badge = OtpBadge(title)
+        self.air_otp_badge.frame.pack(side='right')
         head = ttk.Frame(p)
         head.pack(fill='x', pady=6)
         ttk.Label(head, text='固定航空帳號：').pack(side='left')
@@ -4667,6 +5366,7 @@ class App:
         self.air_combo.bind('<<ComboboxSelected>>', self.air_changed)
         ttk.Button(head, text='複製帳號', command=lambda: self.copy_air(False)).pack(side='left', padx=3)
         ttk.Button(head, text='複製密碼', command=lambda: self.copy_air(True)).pack(side='left', padx=3)
+        ttk.Button(head, text='複製 OTP', command=self.copy_air_otp).pack(side='left', padx=3)
         line = ttk.Frame(p)
         line.pack(fill='x', pady=6)
         ttk.Label(line, text='搜尋：').pack(side='left')
@@ -4705,14 +5405,23 @@ class App:
             if q in ' '.join(str(v) for v in visible).casefold():
                 rows.append((str(i), visible, r))
         self.fill_tree(self.air_tree, self.arrange_rows('routes', rows))
+        # v3.1：航空帳號可能換了，OTP 驗證碼跟著換。
+        self.refresh_otp_display()
 
     def copy_air(self, secret):
-        """把航空帳號的登入帳號（secret 為 True 時是密碼）複製到剪貼簿。"""
-        name = self.data.get('airline_account', '')
-        account = next((a for a in self.data['accounts'] if a.get('name') == name), None)
+        """把航空帳號的登入帳號（secret 為 True 時是密碼）複製到剪貼簿；密碼 30 秒後會嘗試清除（v3.1）。"""
+        account = self.airline_account_record()
         if not account:
             return self.hint('請先在帳號管理新增航空帳號，並在此選擇。')
-        self.copy(account.get('password' if secret else 'login', ''))
+        self.copy(account.get('password' if secret else 'login', ''), secret=bool(secret),
+                  what='密碼' if secret else '')
+
+    def copy_air_otp(self):
+        """「複製 OTP」（貓貓航空）：把航空帳號現在的 OTP 驗證碼複製到剪貼簿。"""
+        account = self.airline_account_record()
+        if not account:
+            return self.hint('請先在帳號管理新增航空帳號，並在此選擇。')
+        return self.copy_otp_of(account, '航空帳號還沒有設定 OTP。\n請到「帳號管理」選取這個帳號，按「設定 OTP」。')
 
     def route_pilot_choices(self, previous=''):
         """回傳航點表單的角色下拉選項（D-29）：有設定航空帳號時只列出那個帳號的角色。
@@ -5239,6 +5948,8 @@ class App:
     def show_search_popup(self):
         """把結果清單顯示在搜尋框下方（已經顯示時只更新位置）；鍵盤焦點留在搜尋框。"""
         self.search_popup.geometry(self.search_popup_geometry())
+        # v3.1：主視窗置頂時，結果清單也要置頂，不然會被主視窗蓋住。
+        follow_topmost(self.search_popup, self.root)
         self.search_popup_shown = True
         self.search_popup.deiconify()
         self.search_popup.lift()
@@ -5575,6 +6286,9 @@ class App:
                     '最近的修改還沒有寫入資料檔。\n現在結束會失去這些修改，確定要結束嗎？',
                     default='no', parent=self.root):
                 return
+        # v3.1：關閉前，剪貼簿裡如果還是剛才複製的密碼或 OTP 驗證碼就清掉；取消還沒執行的計時工作。
+        self.clear_copied_secret()
+        self.cancel_timers()
         self.root.destroy()
 
 

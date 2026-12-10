@@ -13,7 +13,7 @@ import ro_notes
 
 SOURCE = PROJECT / 'ro_notes.py'
 # 主程式可以匯入的模組：Python 標準函式庫、Pillow、cryptography，以及專案自己的模組。
-PROJECT_MODULES = {'images', 'records', 'table_ops', 'table_editor'}
+PROJECT_MODULES = {'images', 'otp', 'records', 'table_ops', 'table_editor'}
 THIRD_PARTY = {'PIL', 'cryptography'}
 
 
@@ -32,8 +32,8 @@ class SourceRulesTest(unittest.TestCase):
         cls.tree = ast.parse(cls.raw.decode('utf-8'))
 
     def test_version(self):
-        """版本常數是 v3.0 可攜版。"""
-        self.assertEqual(ro_notes.VERSION, 'v3.0 可攜版')
+        """版本常數是 v3.1 可攜版。"""
+        self.assertEqual(ro_notes.VERSION, 'v3.1 可攜版')
         self.assertEqual(ro_notes.APP, 'RO 冒險筆記')
 
     def test_utf8_without_bom_and_lf_line_endings(self):

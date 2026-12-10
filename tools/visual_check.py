@@ -3,7 +3,7 @@
 
 用法：python visual_check.py <專案資料夾> <截圖輸出資料夾>
 """
-import sys, io, os, tempfile, shutil, secrets, threading, traceback, time
+import sys, io, os, tempfile, shutil, secrets, threading, traceback, time, base64, ctypes
 from pathlib import Path
 
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')
@@ -18,8 +18,8 @@ import ro_notes
 import images
 from PIL import Image, ImageDraw, ImageGrab
 
-# 保險：90 秒後不管怎樣都結束，避免卡在某個視窗
-threading.Timer(90, lambda: os._exit(3)).start()
+# 保險：150 秒後不管怎樣都結束，避免卡在某個視窗
+threading.Timer(150, lambda: os._exit(3)).start()
 
 tmp = Path(tempfile.mkdtemp(prefix='vis_'))
 ro_notes.ROOT = tmp / 'data'
@@ -55,6 +55,58 @@ def picture(width, height, base):
     return img
 
 
+# v3.1：畫面檢查用的 OTP 金鑰。這是 RFC 6238 文件裡公開的測試金鑰，不是任何人的真金鑰。
+OTP_DEMO_SECRET = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ'
+
+
+def demo_migration_text():
+    """組出一行假的 Google Authenticator「轉移帳戶」資料，裡面有兩個帳戶（金鑰都是假的）。"""
+    def varint(number):
+        """protobuf 的可變長度整數。"""
+        out = bytearray()
+        while True:
+            byte = number & 0x7F
+            number >>= 7
+            out.append(byte | (0x80 if number else 0))
+            if not number:
+                return bytes(out)
+
+    def chunk(number, payload):
+        """protobuf 的長度型欄位。"""
+        return varint(number << 3 | 2) + varint(len(payload)) + payload
+
+    body = b''
+    for secret, name in ((b'12345678901234567890', 'demo_login_a'), (b'demo-key-two-0123456', 'demo_login_b')):
+        account = chunk(1, secret) + chunk(2, name.encode()) + chunk(3, 'RO 假資料'.encode('utf-8'))
+        body += chunk(1, account + varint(4 << 3) + varint(1) + varint(5 << 3) + varint(1) + varint(6 << 3) + varint(2))
+    return 'otpauth-migration://offline?data=' + base64.b64encode(body).decode('ascii')
+
+
+def demo_qr(content):
+    """把文字畫成 QR 碼（PIL.Image），外面留一圈白邊。"""
+    import zxingcpp
+    code = zxingcpp.write_barcode_to_image(zxingcpp.create_barcode(content, zxingcpp.BarcodeFormat.QRCode), scale=5)
+    return Image.frombuffer('L', (code.shape[1], code.shape[0]), bytes(code), 'raw', 'L', 0, 1).copy()
+
+
+def is_above(upper, lower):
+    """問 Windows：視窗 upper 是不是疊在視窗 lower 的上面（照最上層視窗由上到下的順序找）。"""
+    user32 = ctypes.windll.user32
+    user32.GetTopWindow.restype = ctypes.c_void_p
+    user32.GetWindow.restype = ctypes.c_void_p
+    user32.GetWindow.argtypes = (ctypes.c_void_p, ctypes.c_uint)
+    first = int(upper.wm_frame(), 16)
+    second = int(lower.wm_frame(), 16)
+    hwnd = user32.GetTopWindow(None)
+    while hwnd:
+        if hwnd == first:
+            return True
+        if hwnd == second:
+            return False
+        hwnd = user32.GetWindow(hwnd, 2)
+    return None
+
+
 def build_data():
     """建立假資料：帳號、角色（有的有照片）、航點、筆記（含圖片）與表格。"""
     chars = [
@@ -79,7 +131,8 @@ def build_data():
     rows[3][4] = '有換行\n的內容'
     return {
         'accounts': [
-            {'name': '主帳號', 'login': 'demo_login_a', 'password': 'demo-not-real', 'memo': '測試資料'},
+            {'name': '主帳號', 'login': 'demo_login_a', 'password': 'demo-not-real', 'memo': '測試資料',
+             'otp_secret': OTP_DEMO_SECRET},
             {'name': '倉庫帳號', 'login': 'demo_login_b', 'password': 'demo-not-real-2', 'memo': ''},
         ],
         'characters': chars,
@@ -332,6 +385,68 @@ try:
     grab(root, '32_遊戲筆記_分類照順序')
     app.nb.select(0)
     print('screen', root.winfo_screenwidth(), root.winfo_screenheight(), 'work area', ro_notes.work_area(root))
+
+    # v3.1：帳號管理選到有 OTP 的帳號（標題列右邊顯示驗證碼與倒數）
+    app.nb.select(4)
+    app.accounts_tree.selection_set('0')
+    app.show_account_characters()
+    pump(700)
+    grab(root, '33_帳號管理_選取有OTP的帳號')
+    print('otp badge', repr(app.account_otp_badge.code.get()), repr(app.account_otp_badge.left.get()),
+          'air badge', repr(app.air_otp_badge.code.get()))
+    shown = app.account_otp_badge.code.get()
+    pump(1200)
+    print('otp timer running:', app._otp_job is not None, 'countdown moved or same code:',
+          shown == app.account_otp_badge.code.get() or len(app.account_otp_badge.code.get()) == 7)
+
+    # v3.1：「設定 OTP」視窗（選沒有 OTP 的帳號）：剛開、貼上金鑰、讀到兩個帳戶的 QR 碼、圖片裡沒有 QR 碼
+    app.accounts_tree.selection_set('1')
+    app.show_account_characters()
+
+    def otp_steps(win):
+        """在「設定 OTP」視窗依序操作並截圖。"""
+        form = app.otp_dialog
+        form.text.set(OTP_DEMO_SECRET)
+        pump(300)
+        grab(win, '35_設定OTP_貼上金鑰後')
+        print('otp preview', repr(form.preview.get().splitlines()[0]))
+        form.use_image(demo_qr(demo_migration_text()))
+        pump(300)
+        grab(win, '36_設定OTP_QR碼裡有兩個帳戶')
+        print('otp choices', list(form.choices.get(0, 'end')))
+        form.choices.selection_set(0)
+        form.refresh_preview()
+        form.use_image(picture(320, 320, (200, 200, 200)))
+        pump(300)
+        grab(win, '37_設定OTP_圖片裡沒有QR碼')
+        print('otp error', repr(form.error.get().splitlines()[0]))
+
+    modal_step('34_設定OTP', app.setup_account_otp, extra=otp_steps)
+    print('account 1 still has no otp:', 'otp_secret' not in app.data['accounts'][1])
+
+    # v3.1：視窗置頂。開了之後按鈕變成「✓ 視窗置頂」；之後開的表格視窗要疊在主視窗上面，不能被蓋住
+    app.nb.select(0)
+    app.toggle_topmost()
+    pump(500)
+    grab(root, '38_視窗置頂_開啟')
+    editor = app.open_table_editor(app.data['tables'][1])
+    pump(700)
+    print('topmost on: main', ro_notes.is_topmost(root), 'table window', ro_notes.is_topmost(editor.window),
+          'table window above main:', is_above(editor.window, root))
+    if not is_above(editor.window, root):
+        problems.append('置頂時表格視窗沒有疊在主視窗上面')
+    grab(editor.window, '39_視窗置頂_表格視窗在主視窗上面')
+    app.global_query.set('艾莉絲')
+    app.search_entry.focus_force()
+    pump(500)
+    print('search popup topmost', ro_notes.is_topmost(app.search_popup), 'above main:', is_above(app.search_popup, root))
+    app.global_query.set('')
+    editor.close()
+    app.toggle_topmost()
+    pump(300)
+    print('topmost off: main', ro_notes.is_topmost(root), 'settings', ro_notes.load_settings().get('topmost'))
+    if ro_notes.is_topmost(root):
+        problems.append('關掉置頂之後主視窗還是置頂')
 
     # 最小視窗尺寸
     root.geometry('1000x650')

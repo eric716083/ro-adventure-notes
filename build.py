@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
-"""建置可攜版：建立專用 venv、安裝套件、跑測試、用 PyInstaller 打包、產生 ZIP。
+"""建置可攜版：建立專用 venv、安裝套件（含讀 QR 碼的 zxing-cpp）、跑測試、用 PyInstaller 打包、產生 ZIP。
 
 用法（PowerShell）：
     python D:\\ro-adventure-notes\\build.py
 
-版本只寫在一個地方：ro_notes.py 的 VERSION（例如「v3.0 可攜版」）。
+版本只寫在一個地方：ro_notes.py 的 VERSION（例如「v3.1 可攜版」）。
 輸出資料夾的名稱、ZIP 的檔名與「這一版更新說明」的檔名都從它算出來，這個檔案沒有寫死任何版本號。
 
 產出（<版本> 是版本代號，例如 v3.0）：
@@ -25,7 +25,11 @@ NAME = 'RO冒險筆記'
 # 主程式與它匯入的模組：全部都要包進 exe，也全部都要附在可攜資料夾裡（「python ro_notes.py」才跑得起來）。
 # 主程式多匯入了一個專案內的模組卻沒有加進這裡時，tests/test_review_fixes.py 會失敗，建置就不會往下做。
 MAIN_SOURCE = 'ro_notes.py'
-SOURCE_FILES = (MAIN_SOURCE, 'images.py', 'records.py', 'table_editor.py', 'table_ops.py')
+SOURCE_FILES = (MAIN_SOURCE, 'images.py', 'otp.py', 'records.py', 'table_editor.py', 'table_ops.py')
+# 讀 QR 碼圖片用的第三方套件（v3.1 新增，只有 otp.py 會用到）：版本與檔案的 SHA-256 固定在這個檔案裡。
+QR_REQUIREMENTS = HERE / 'requirements-qr.txt'
+# 上面那個套件匯入時用的名稱：otp.py 是用到時才匯入的，所以打包時要點名，確定它被包進 exe。
+QR_MODULE = 'zxingcpp'
 
 
 def read_version(source=None):
@@ -98,6 +102,8 @@ def prepare_venv():
         run(sys.executable, '-m', 'venv', VENV)
     run(PY, '-m', 'pip', 'install', '--quiet', '--upgrade', 'pip')
     run(PY, '-m', 'pip', 'install', '--quiet', 'pillow', 'cryptography', 'pyinstaller')
+    # 讀 QR 碼的套件：只裝 requirements-qr.txt 指定的那一版，下載的檔案和裡面寫的 SHA-256 對不上就不裝。
+    run(PY, '-m', 'pip', 'install', '--quiet', '--require-hashes', '--only-binary', ':all:', '-r', QR_REQUIREMENTS)
 
 
 def run_tests():
@@ -113,13 +119,14 @@ def sibling_modules():
 def pyinstaller_args():
     """回傳交給 PyInstaller 的參數清單：資料夾型（onedir）、無黑窗的 exe。
 
-    主程式會匯入旁邊的模組（images、records、table_editor、table_ops）：用 --paths 指明到專案資料夾找，
+    主程式會匯入旁邊的模組（images、otp、records、table_editor、table_ops）：用 --paths 指明到專案資料夾找，
     再用 --hidden-import 逐一點名，確定每一個都會被包進 exe，不只靠自動偵測。
+    讀 QR 碼的 zxingcpp 是 otp.py 用到時才匯入的，也一併點名（v3.1）。
     """
     args = ['-m', 'PyInstaller', '--noconfirm', '--clean', '--windowed', '--onedir',
             '--name', NAME, '--distpath', HERE / 'dist', '--workpath', HERE / 'build',
             '--specpath', HERE / 'build', '--paths', HERE]
-    for module in sibling_modules():
+    for module in sibling_modules() + [QR_MODULE]:
         args.extend(['--hidden-import', module])
     args.append(HERE / MAIN_SOURCE)
     return args

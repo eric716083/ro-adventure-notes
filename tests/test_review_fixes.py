@@ -1063,8 +1063,8 @@ class BuildScriptTest(unittest.TestCase):
         """ZIP 檔名用的是 ro_notes.VERSION 的版本代號，不會再把 v2.8 標成 v2.4。"""
         self.assertEqual(build.read_version(), ro_notes.VERSION)
         tag = ro_notes.VERSION.split()[0]
-        self.assertEqual(tag, 'v3.0')
-        self.assertEqual(build.ZIP.name, 'RO冒險筆記_v3.0_可攜版.zip')
+        self.assertEqual(tag, 'v3.1')
+        self.assertEqual(build.ZIP.name, 'RO冒險筆記_v3.1_可攜版.zip')
         self.assertEqual(build.ZIP, build.zip_path())
         self.assertEqual(build.ZIP.parent, PROJECT / 'dist')
         fallback = [path.name for path in (PROJECT / 'releases' / 'v2.4-portable').glob('*.zip')]
@@ -1072,7 +1072,7 @@ class BuildScriptTest(unittest.TestCase):
 
     def test_version_helpers(self):
         """版本文字換成檔名用的代號；讀不出版本時明確報錯。"""
-        self.assertEqual(build.version_tag('v3.0 可攜版'), 'v3.0')
+        self.assertEqual(build.version_tag('v3.1 可攜版'), 'v3.1')
         self.assertEqual(build.zip_path('v9.9 測試版').name, 'RO冒險筆記_v9.9_可攜版.zip')
         with self.assertRaises(ValueError):
             build.version_tag('  ')
@@ -1161,7 +1161,7 @@ class BuildScriptTest(unittest.TestCase):
 
 
 class DocumentsTest(unittest.TestCase):
-    """README.md、使用說明.txt、更新說明.txt 是 v3.0 的內容（規格第 13 節完成條件 3）。"""
+    """README.md、使用說明.txt、更新說明.txt 是 v3.1 的內容（規格第 13 節完成條件 3）。"""
 
     NAMES = ('README.md', '使用說明.txt', '更新說明.txt')
     OLD = PROJECT / 'releases' / 'v2.4-portable'
@@ -1171,14 +1171,14 @@ class DocumentsTest(unittest.TestCase):
         return (PROJECT / name).read_bytes()
 
     def test_three_documents_exist_with_the_three_sections(self):
-        """三份文件都在，都是 UTF-8（LF 換行），標明 v3.0，並分列「已完成」「已測試」「已知限制」。"""
+        """三份文件都在，都是 UTF-8（LF 換行），標明 v3.1，並分列「已完成」「已測試」「已知限制」。"""
         for name in self.NAMES:
             with self.subTest(name=name):
                 raw = self.read(name)
                 self.assertNotIn(b'\r', raw)
                 self.assertFalse(raw.startswith(b'\xef\xbb\xbf'))
                 text = raw.decode('utf-8')
-                self.assertIn('v3.0', text)
+                self.assertIn('v3.1', text)
                 for heading in ('已完成', '已測試', '已知限制'):
                     self.assertIn(heading, text)
 
@@ -1192,7 +1192,7 @@ class DocumentsTest(unittest.TestCase):
     def test_user_guide_describes_v25_behaviour(self):
         """使用說明講的是 v2.8 的行為：備份時機、操作前備份、鎖定檔、錯誤記錄、三個新功能與退回 v2.4 的做法。"""
         text = self.read('使用說明.txt').decode('utf-8')
-        self.assertTrue(text.startswith('RO 冒險筆記 v3.0 可攜版'))
+        self.assertTrue(text.startswith('RO 冒險筆記 v3.1 可攜版'))
         for phrase in ('auto_backups', 'pre_', '.lock', 'error.log', '表格', '批量', '照片',
                        '一次只能開一個', '升級前', '還原備份'):
             self.assertIn(phrase, text)
